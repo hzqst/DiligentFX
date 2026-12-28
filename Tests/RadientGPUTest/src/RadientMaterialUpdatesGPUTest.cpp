@@ -51,6 +51,176 @@ QuadSetups MakeDefaultQuadSetups()
     return Setups;
 }
 
+// Instance the first quad's mesh with the second quad's material. The new
+// instance must match the second quad while the original keeps its own color.
+TEST(RadientMaterialUpdatesGPUTest, RendersPerEntityMaterialOverrideOnSharedMesh)
+{
+    GPUTestingEnvironment::ScopedReset AutoReset;
+    RadientQuadTestScene               Scene;
+    ASSERT_NO_FATAL_FAILURE(Scene.Initialize(MakeDefaultQuadSetups()));
+
+    SampledColors Reference;
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(Reference));
+    ASSERT_GT(Reference[0][0], Reference[1][0] + 20);
+    ASSERT_GT(Reference[1][0], Reference[3][0] + 20);
+
+    // The fourth quad is fully discarded by its alpha cutoff. Place the new
+    // instance in front of it so the same readback also detects a missing draw.
+    RefCntAutoPtr<IRadientSceneWriter> pWriter;
+    ASSERT_EQ(Scene.pEngine->CreateSceneWriter(Scene.pScene, &pWriter), RADIENT_STATUS_OK);
+    RadientEntityDesc Desc;
+    Desc.Transform.Position.x = 1.5f;
+    Desc.Transform.Position.z = 0.25f;
+    RadientEntityID Entity    = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Entity), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Entity, {Scene.Meshes[0]}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {}), RADIENT_STATUS_OK);
+    const RadientMaterialBinding Binding{0, Scene.Materials[1]};
+    ASSERT_EQ(pWriter->SetMaterialBindings(Entity, {&Binding, 1}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+
+    ASSERT_NO_FATAL_FAILURE(Scene.RenderUntilReady());
+    SampledColors Actual;
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(Actual));
+    ExpectSameColor(Actual[3], Reference[1]);
+    ExpectSameColor(Actual[0], Reference[0]);
+
+    // Replace the live override with the fully discarded material, then clear
+    // it. The preview should disappear and return with the mesh's authored color.
+    const RadientMaterialBinding Masked{0, Scene.Materials[3]};
+    ASSERT_EQ(pWriter->SetMaterialBindings(Entity, {&Masked, 1}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_NO_FATAL_FAILURE(Scene.RenderUntilReady());
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(Actual));
+    ExpectSameColor(Actual[3], Reference[3]);
+    ExpectSameColor(Actual[0], Reference[0]);
+
+    ASSERT_EQ(pWriter->RemoveComponent(Entity, RADIENT_COMPONENT_TYPE_MATERIAL_BINDINGS), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_NO_FATAL_FAILURE(Scene.RenderUntilReady());
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(Actual));
+    ExpectSameColor(Actual[3], Reference[0]);
+    ExpectSameColor(Actual[0], Reference[0]);
+}
+
+// A dielectric with IOR 2 has F0 = 1/9. Scaling either its specular color or
+// weight by 0.36 must reproduce the iridescence of IOR 1.5 (F0 = 0.04).
+TEST(RadientMaterialUpdatesGPUTest, IridescenceUsesSpecularColorAndWeight)
+{
+    GPUTestingEnvironment::ScopedReset AutoReset;
+    QuadSetups                         Setups;
+    for (QuadSetup& Setup : Setups)
+    {
+        Setup.ShadingModel = RADIENT_SURFACE_SHADING_MODEL_METALLIC_ROUGHNESS;
+        Setup.SurfaceMode  = RADIENT_MATERIAL_SURFACE_MODE_OPAQUE;
+        Setup.Features     = RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_IRIDESCENCE | RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SPECULAR;
+    }
+
+    struct MaterialParams
+    {
+        Float32       IOR;
+        RadientFloat3 SpecularColor;
+        Float32       SpecularWeight;
+    };
+    constexpr MaterialParams Params[] = {
+        {1.5f, {1.f, 1.f, 1.f}, 1.f},
+        {2.f, {0.36f, 0.36f, 0.36f}, 1.f},
+        {2.f, {1.f, 1.f, 1.f}, 0.36f},
+        {2.f, {1.f, 0.36f, 0.36f}, 1.f},
+    };
+
+    RadientQuadTestScene Scene;
+    ASSERT_NO_FATAL_FAILURE(Scene.Initialize(Setups));
+    ASSERT_EQ(Scene.pView->SetDebugVisualization(RADIENT_DEBUG_VISUALIZATION_IRIDESCENCE), RADIENT_STATUS_OK);
+    for (Uint32 Index = 0; Index < Scene.Materials.size(); ++Index)
+    {
+        IRadientMaterialAsset&                Material   = *Scene.Materials[Index];
+        IRadientMaterialDefinitionAsset&      Definition = *Material.GetDefinition();
+        RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+        ASSERT_EQ(Material.CreateWriter(&pWriter), RADIENT_STATUS_OK);
+
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialMetallicFactorName, 0.f), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialIridescenceFactorName, 1.f), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialIORName, Params[Index].IOR), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialSpecularColorFactorName, Params[Index].SpecularColor), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialSpecularWeightName, Params[Index].SpecularWeight), RADIENT_STATUS_OK);
+        ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    }
+
+    ASSERT_EQ(Scene.RenderFrame(), RADIENT_STATUS_OK);
+    SampledColors Colors;
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(Colors));
+    ExpectSameColor(Colors[1], Colors[0]);
+    ExpectSameColor(Colors[2], Colors[0]);
+
+    // Only the red channel has a higher F0 on the last quad.
+    EXPECT_GT(Colors[3][0], Colors[0][0] + 5);
+    EXPECT_NEAR(Colors[3][1], Colors[0][1], 2);
+    EXPECT_NEAR(Colors[3][2], Colors[0][2], 2);
+}
+
+// Tessera disables transmission and volume. Their presence in the definition
+// must not shift texture metadata in the uploaded shader layout, even after edits.
+TEST(RadientMaterialUpdatesGPUTest, RendersAndUpdatesMaterialsWithDisabledFeatures)
+{
+    GPUTestingEnvironment::ScopedReset AutoReset;
+    QuadSetups                         Setups;
+    for (QuadSetup& Setup : Setups)
+    {
+        Setup.ShadingModel = RADIENT_SURFACE_SHADING_MODEL_METALLIC_ROUGHNESS;
+        Setup.Color        = {1.f, 1.f, 1.f, 1.f};
+        Setup.UVBias       = {0.75f, 0.5f};
+    }
+    Setups[1].Features = RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION;
+    Setups[2].Features = RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION |
+        RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_VOLUME;
+    Setups[3].Features = Setups[2].Features | RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SPECULAR;
+
+    RadientQuadTestScene Scene;
+    ASSERT_NO_FATAL_FAILURE(Scene.Initialize(Setups));
+    // Base-color visualization still runs the material texture sampling path,
+    // but makes the comparison independent of lighting and specular highlights.
+    ASSERT_EQ(Scene.pView->SetDebugVisualization(RADIENT_DEBUG_VISUALIZATION_BASE_COLOR), RADIENT_STATUS_OK);
+    ASSERT_EQ(Scene.RenderFrame(), RADIENT_STATUS_OK);
+    const RadientSceneRevisions SceneRevisions = Scene.pScene->GetSceneRevisions();
+    SampledColors               InitialColors;
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(InitialColors));
+    ASSERT_GT(InitialColors[0][1], InitialColors[0][0] + 20);
+    ASSERT_GT(InitialColors[0][2], InitialColors[0][0] + 20);
+    for (Uint32 Index = 1; Index < InitialColors.size(); ++Index)
+    {
+        SCOPED_TRACE(Index);
+        ExpectSameColor(InitialColors[Index], InitialColors[0]);
+    }
+
+    // Supported scalar and texture parameters must continue rendering correctly
+    // after edits when the definition also contains unsupported features.
+    for (RefCntAutoPtr<IRadientMaterialAsset>& pMaterial : Scene.Materials)
+    {
+        IRadientMaterialDefinitionAsset&      Definition = *pMaterial->GetDefinition();
+        RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+        ASSERT_EQ(pMaterial->CreateWriter(&pWriter), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialBaseColorFactorName,
+                                       RadientFloat4{0.5f, 0.75f, 0.25f, 1.f}),
+                  RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pWriter, RadientStandardMaterialBaseColorTextureUVBiasName,
+                                       RadientFloat2{0.25f, 0.5f}),
+                  RADIENT_STATUS_OK);
+        ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    }
+    ASSERT_EQ(Scene.RenderFrame(), RADIENT_STATUS_OK);
+    SampledColors UpdatedColors;
+    ASSERT_NO_FATAL_FAILURE(Scene.ReadColors(UpdatedColors));
+    ASSERT_GT(UpdatedColors[0][0], InitialColors[0][0] + 20);
+    ASSERT_GT(UpdatedColors[0][0], UpdatedColors[0][2] + 20);
+    for (Uint32 Index = 1; Index < UpdatedColors.size(); ++Index)
+    {
+        SCOPED_TRACE(Index);
+        ExpectSameColor(UpdatedColors[Index], UpdatedColors[0]);
+    }
+    EXPECT_EQ(Scene.pScene->GetSceneRevisions(), SceneRevisions);
+}
+
 TEST(RadientMaterialUpdatesGPUTest, UpdatesRenderedShaderPropertiesWithoutSceneChanges)
 {
     GPUTestingEnvironment::ScopedReset AutoReset;

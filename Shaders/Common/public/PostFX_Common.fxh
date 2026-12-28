@@ -3,6 +3,10 @@
 
 #include "ShaderUtilities.fxh"
 
+#ifndef POSTFX_OPTION_OCTAHEDRAL_NORMALS
+#   define POSTFX_OPTION_OCTAHEDRAL_NORMALS 0
+#endif
+
 #define M_PI                      3.14159265358979
 #define M_HALF_PI                 1.57079632679490
 #define M_EPSILON                 1e-3
@@ -11,6 +15,26 @@
 #define FLT_EPS                   5.960464478e-8
 #define FLT_MAX                   3.402823466e+38
 #define FLT_MIN                   1.175494351e-38
+
+// Return the direction without normalizing it. SSR can normalize after the view transform.
+float3 DecodePostFXNormal(float3 SampledNormal)
+{
+#if POSTFX_OPTION_OCTAHEDRAL_NORMALS
+    return UnpackOctahedralNormal(SampledNormal.xy);
+#else
+    return SampledNormal;
+#endif
+}
+
+// XYZ buffers already store unit normals.
+float3 DecodePostFXUnitNormal(float3 SampledNormal)
+{
+#if POSTFX_OPTION_OCTAHEDRAL_NORMALS
+    return normalize(DecodePostFXNormal(SampledNormal));
+#else
+    return SampledNormal;
+#endif
+}
 
 struct CRNG
 {
@@ -91,9 +115,14 @@ float3 ProjectPosition(float3 Origin, float4x4 Transform)
     return Projected.xyz;
 }
 
-float3 ProjectDirection(float3 Origin, float3 Direction, float3 OriginSS, float4x4 Mat)
+// Project the ray direction without projecting a point that may be on or behind the camera.
+float3 ProjectDirection(float3 Direction, float3 OriginSS, float4x4 Mat)
 {
-    return ProjectPosition(Origin + Direction, Mat) - OriginSS;
+    float4 ClipDirection = mul(float4(Direction, 0.0), Mat);
+    float3 OriginNDC     = float3(TexUVToNormalizedDeviceXY(OriginSS.xy), DepthToNormalizedDeviceZ(OriginSS.z));
+    // Differentiate clip.xyz / clip.w along the ray. The positive 1 / origin.w scale
+    // does not affect the direction. For orthographic projections, ClipDirection.w is zero.
+    return (ClipDirection.xyz - OriginNDC * ClipDirection.w) * F3NDC_XYZ_TO_UVD_SCALE;
 }
 
 float3 InvProjectPosition(float3 Coord, float4x4 Transform)
@@ -106,8 +135,15 @@ float3 InvProjectPosition(float3 Coord, float4x4 Transform)
 
 float3 ScreenXYDepthToViewSpace(float3 Coord, float4x4 Transform)
 {
-    float3 NDC = float3(TexUVToNormalizedDeviceXY(Coord.xy), DepthToCameraZ(Coord.z, Transform));
-    return float3(NDC.z * NDC.x / MATRIX_ELEMENT(Transform, 0, 0), NDC.z * NDC.y / MATRIX_ELEMENT(Transform, 1, 1), NDC.z);
+    float2 NDC       = TexUVToNormalizedDeviceXY(Coord.xy);
+    float  ViewZ     = DepthToCameraZ(Coord.z, Transform);
+    float2 ProjScale = float2(MATRIX_ELEMENT(Transform, 0, 0), MATRIX_ELEMENT(Transform, 1, 1));
+
+    // Undo the projection offset (including TAA jitter) before scaling perspective XY by view-space Z.
+    bool   IsPerspective = MATRIX_ELEMENT(Transform, 3, 3) == 0.0;
+    float2 ProjOffset    = IsPerspective ? MATRIX_ROW(Transform, 2).xy : MATRIX_ROW(Transform, 3).xy;
+    float2 XY            = (NDC - ProjOffset) * (IsPerspective ? ViewZ : 1.0);
+    return float3(XY / ProjScale, ViewZ);
 }
 
 bool IsInsideScreen(int2 PixelCoord, int2 Dimension)
@@ -126,10 +162,37 @@ bool IsInsideScreen(float2 PixelCoord, float2 Dimension)
            PixelCoord.y < Dimension.y;
 }
 
+// Derive the size from mip zero for Android and WebGL. Each axis stops shrinking at one texel.
+int2 GetMipDimensions(int2 BaseDimensions, int MipLevel)
+{
+    return max(BaseDimensions >> MipLevel, int2(1, 1));
+}
+
 int2 ClampScreenCoord(int2 PixelCoord, int2 Dimension)
 {
     return clamp(PixelCoord, int2(0, 0), Dimension - int2(1, 1));
 }
+
+#ifdef SUPPORTED_SHADER_SRV
+// XY are the source dimensions and Z is the mip level relative to the bound view.
+int3 GetSourceMipInfo(Texture2D<float> Source, uint InstanceID)
+{
+    int2 Dimensions;
+    Source.GetDimensions(Dimensions.x, Dimensions.y);
+#   if SUPPORTED_SHADER_SRV
+    return int3(Dimensions, 0);
+#   else
+    // GenerateMips encodes the source level in the vertex ID when the full chain is bound.
+    int MipLevel = int(InstanceID);
+    return int3(GetMipDimensions(Dimensions, MipLevel), MipLevel);
+#   endif
+}
+
+float LoadSourceMip(Texture2D<float> Source, int2 Position, int3 MipInfo)
+{
+    return Source.Load(int3(ClampScreenCoord(Position, MipInfo.xy), MipInfo.z));
+}
+#endif
 
 float ComputeSpatialWeight(float Distance, float Sigma)
 {

@@ -26,7 +26,7 @@
 
 #pragma once
 
-#include "Assets/RadientMaterialChangeTracker.hpp"
+#include "Assets/RadientMaterialAssetFactory.hpp"
 #include "RadientMaterials.h"
 
 #include "HashUtils.hpp"
@@ -34,15 +34,7 @@
 #include "RefCntAutoPtr.hpp"
 #include "STDAllocator.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4127) // conditional expression is constant
-#    pragma warning(disable : 4702) // unreachable code
-#endif
-#include "absl/container/flat_hash_map.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
 
 #include <memory>
 #include <utility>
@@ -173,6 +165,12 @@ public:
         return m_Data.GetDesc().Reference;
     }
 
+    virtual const Char* DILIGENT_CALL_TYPE GetName() const override final
+    {
+        const Char* Name = GetDesc().Name;
+        return Name != nullptr && Name[0] != 0 ? Name : nullptr;
+    }
+
     virtual RADIENT_ASSET_TYPE DILIGENT_CALL_TYPE GetType() const override final
     {
         return RADIENT_ASSET_TYPE_MATERIAL_DEFINITION;
@@ -202,7 +200,8 @@ public:
                                                             RadientMaterialParameterHandle* pHandle) const override final;
 
     RefCntAutoPtr<IRadientMaterialAsset> CreateAsset(
-        const RadientMaterialDetail::MaterialAssetIdentity& Identity);
+        const RadientMaterialDetail::MaterialAssetCreateInfo& CI,
+        IRadientMaterialWriter**                              ppInitialWriter);
 
     Uint32 GetShaderDataSize() const noexcept
     {

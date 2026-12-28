@@ -13,6 +13,7 @@ set(SOURCE
     src/Animation/RadientSkeletonPoseImpl.cpp
     src/Assets/RadientAnimationClipAsset.cpp
     src/Assets/RadientAssetManagerImpl.cpp
+    src/Assets/RadientDefaultAssetResolver.cpp
     src/Assets/RadientAssetResolver.cpp
     src/Assets/RadientAssetValidation.cpp
     src/Assets/RadientCacheKeyBuilder.cpp
@@ -30,7 +31,6 @@ set(SOURCE
     src/Assets/RadientMorphTargets.cpp
     src/Assets/RadientMeshPrimitives.cpp
     src/Assets/RadientMeshVertexSource.cpp
-    src/Assets/RadientMeshViewCreateInfoSnapshot.hpp
     src/Assets/RadientMeshViewSource.cpp
     src/Assets/RadientSkinning.cpp
     src/Assets/RadientStandardMaterial.cpp
@@ -49,24 +49,33 @@ set(SOURCE
     src/Import/RadientSceneImporterImpl.cpp
     src/Import/RadientSceneInstantiation.cpp
     src/Math/RadientMath.cpp
+    src/Math/RadientMeshUtils.cpp
     src/Render/RadientDrawList.cpp
     src/Render/RadientFrameSRBCache.cpp
     src/Render/RadientFrameRenderTargets.cpp
     src/Render/RadientLightList.cpp
     src/Render/RadientMaterialSRBTable.cpp
     src/Render/RadientPBRRenderer.cpp
+    src/Render/RadientPixelReadbackImpl.cpp
     src/Render/RadientPostFXParameters.cpp
     src/Render/RadientRenderPipeline.cpp
     src/Render/RadientRendererImpl.cpp
+    src/Render/RadientRenderTargetImpl.cpp
+    src/Render/RadientPreviewMaterialGenerator.cpp
+    src/Render/RadientTextureRenderer.cpp
+    src/Render/Tessera/Passes/RadientTesseraCompositionPass.cpp
     src/Render/Tessera/Passes/RadientTesseraGeometryPass.cpp
-    src/Render/Tessera/Passes/RadientTesseraPostProcessPipeline.cpp
+    src/Render/Tessera/Passes/RadientTesseraImageFXPipeline.cpp
+    src/Render/Tessera/Passes/RadientTesseraOITAttenuationPass.cpp
     src/Render/Tessera/Passes/RadientTesseraSkyboxPass.cpp
+    src/Render/Tessera/Passes/RadientTesseraSurfaceFXPipeline.cpp
     src/Render/Tessera/RadientTesseraDrawableCache.cpp
     src/Render/Tessera/RadientTesseraFrameHistory.cpp
     src/Render/Tessera/RadientTesseraGeometryRenderer.cpp
     src/Render/Tessera/RadientTesseraBufferSuballocator.cpp
     src/Render/Tessera/RadientTesseraMaterialCache.cpp
     src/Render/Tessera/RadientTesseraMorphData.cpp
+    src/Render/Tessera/RadientTesseraPostFX.cpp
     src/Render/Tessera/RadientTesseraRenderTechnique.cpp
     src/Render/Tessera/RadientTesseraSkinData.cpp
     src/Scene/Components/RadientMaterialBindingsStorage.cpp
@@ -91,6 +100,9 @@ set(INCLUDE
     include/Assets/RadientAssetCache.hpp
     include/Assets/RadientAssetManagerImpl.hpp
     include/Assets/RadientAssetResolver.hpp
+    include/Assets/RadientNetworkAssetResolverCommon.hpp
+    include/Assets/RadientHTTPContent.hpp
+    include/Assets/RadientAssetData.hpp
     include/Assets/RadientAssetURI.hpp
     include/Assets/RadientAssetValidation.hpp
     include/Assets/RadientCacheKeyBuilder.hpp
@@ -106,6 +118,7 @@ set(INCLUDE
     include/Assets/RadientMorphTargetData.hpp
     include/Assets/RadientMorphTargetSource.hpp
     include/Assets/RadientMeshVertexSource.hpp
+    include/Assets/RadientMeshViewCreateInfoSnapshot.hpp
     include/Assets/RadientMeshViewSource.hpp
     include/Assets/RadientTextureAssetManager.hpp
     include/Assets/RadientTextureFormat.hpp
@@ -122,17 +135,27 @@ set(INCLUDE
     include/Import/RadientSceneInstantiation.hpp
     include/Import/RadientSceneImporterImpl.hpp
     include/Math/RadientMath.hpp
+    include/Math/RadientMeshUtils.hpp
+    include/Math/RadientSIMD.hpp
+    include/Math/RadientSIMDNEON.hpp
+    include/Math/RadientSIMDSSE.hpp
+    include/Math/RadientSIMDWasm.hpp
     include/Render/RadientDrawableMesh.hpp
     include/Render/RadientDrawList.hpp
     include/Render/RadientFrameSRBCache.hpp
     include/Render/RadientFrameRenderTargets.hpp
     include/Render/RadientLightList.hpp
+    include/Render/RadientMaterialFeatures.hpp
     include/Render/RadientMaterialSRBTable.hpp
     include/Render/RadientPBRRenderer.hpp
     include/Render/RadientPostFXParameters.hpp
     include/Render/RadientRenderPipeline.hpp
     include/Render/RadientRenderTechnique.hpp
+    include/Render/RadientPixelReadbackImpl.hpp
     include/Render/RadientRendererImpl.hpp
+    include/Render/RadientRenderTargetImpl.hpp
+    include/Render/RadientPreviewMaterialGenerator.hpp
+    include/Render/RadientTextureRenderer.hpp
     include/Render/RadientVertexAttributes.hpp
     include/Scene/Components/RadientMaterialBindingsStorage.hpp
     include/Scene/Components/RadientMeshComponentStorage.hpp
@@ -140,18 +163,26 @@ set(INCLUDE
     include/Scene/RadientSceneImpl.hpp
     include/Scene/RadientSceneState.hpp
     include/Scene/RadientSceneWriterImpl.hpp
+    include/Render/Tessera/Passes/RadientTesseraCompositionPass.hpp
     include/Render/Tessera/Passes/RadientTesseraGeometryPass.hpp
-    include/Render/Tessera/Passes/RadientTesseraPostProcessPipeline.hpp
+    include/Render/Tessera/Passes/RadientTesseraImageFXPipeline.hpp
+    include/Render/Tessera/Passes/RadientTesseraOITAttenuationPass.hpp
     include/Render/Tessera/Passes/RadientTesseraSkyboxPass.hpp
+    include/Render/Tessera/Passes/RadientTesseraSurfaceFXPipeline.hpp
     include/Render/Tessera/RadientTesseraDrawableCache.hpp
     include/Render/Tessera/RadientTesseraFrameHistory.hpp
     include/Render/Tessera/RadientTesseraGeometryRenderer.hpp
     include/Render/Tessera/RadientTesseraBufferSuballocator.hpp
     include/Render/Tessera/RadientTesseraMaterialCache.hpp
     include/Render/Tessera/RadientTesseraMorphData.hpp
+    include/Render/Tessera/RadientTesseraPostFX.hpp
     include/Render/Tessera/RadientTesseraRenderTechnique.hpp
     include/Render/Tessera/RadientTesseraSkinData.hpp
     include/Scene/Components/RadientMorphComponentStorage.hpp
+    include/Utilities/RadientAbseilBTreeMap.hpp
+    include/Utilities/RadientAbseilFlatHashMap.hpp
+    include/Utilities/RadientAbseilFlatHashSet.hpp
+    include/Utilities/RadientAbseilInlinedVector.hpp
 )
 
 set(INTERFACE
@@ -168,7 +199,9 @@ set(INTERFACE
     interface/RadientMeshImportServices.h
     interface/RadientMeshPrimitives.h
     interface/RadientMorphTargets.h
+    interface/RadientPixelReadback.h
     interface/RadientRenderer.h
+    interface/RadientRenderTarget.h
     interface/RadientScene.h
     interface/RadientSceneAssetImporter.hpp
     interface/RadientSceneImporter.h
@@ -180,6 +213,20 @@ set(INTERFACE
     interface/RadientVertexLayout.h
     interface/RadientView.h
 )
+
+if(PLATFORM_WEB)
+    list(APPEND SOURCE src/Assets/RadientNetworkAssetResolverWeb.cpp)
+    set_source_files_properties(src/Math/RadientMeshUtils.cpp PROPERTIES COMPILE_OPTIONS "-msimd128")
+elseif(PLATFORM_ANDROID)
+    list(APPEND SOURCE src/Assets/RadientNetworkAssetResolverAndroid.cpp)
+elseif(PLATFORM_APPLE)
+    list(APPEND SOURCE src/Assets/RadientNetworkAssetResolverApple.mm)
+    # ARC owns Foundation objects captured by asynchronous completion callbacks.
+    set_source_files_properties(src/Assets/RadientNetworkAssetResolverApple.mm
+        PROPERTIES COMPILE_OPTIONS "-fobjc-arc")
+else()
+    list(APPEND SOURCE src/Assets/RadientNetworkAssetResolverNative.cpp)
+endif()
 
 set(RADIENT_SOURCE ${SOURCE} ${INCLUDE} ${INTERFACE} readme.md)
 add_library(Radient STATIC ${RADIENT_SOURCE})
@@ -206,7 +253,9 @@ PRIVATE
     EnTT
     absl::btree
     absl::flat_hash_map
+    absl::flat_hash_set
     absl::inlined_vector
+    absl::span
 )
 
 if (MSVC)
@@ -219,3 +268,29 @@ set_target_properties(Radient PROPERTIES
 )
 
 source_group(TREE ${CMAKE_CURRENT_SOURCE_DIR} FILES ${RADIENT_SOURCE})
+
+option(RADIENT_GENERATE_BINDINGS "Enable Radient binding generation and tests" OFF)
+option(RADIENT_BUILD_JAVA_BINDINGS "Build Radient Java/JNI bindings and integration tests" OFF)
+if(RADIENT_GENERATE_BINDINGS OR RADIENT_BUILD_JAVA_BINDINGS)
+    add_subdirectory(bindings)
+endif()
+
+if(PLATFORM_WEB)
+    # The network resolver calls these native functions from EM_JS. Its JS
+    # dependencies do not retain native exports; propagate additive linker
+    # requirements without replacing the application's EXPORTED_FUNCTIONS.
+    target_link_options(Radient INTERFACE
+        "-msimd128"
+        "-Wl,--export=malloc"
+        "-Wl,--export=free"
+    )
+elseif(PLATFORM_APPLE)
+    target_link_libraries(Radient PRIVATE "-framework Foundation")
+elseif(PLATFORM_ANDROID)
+    # Android supplies HTTP and TLS through java.net; only content decoding uses zlib.
+    target_link_libraries(Radient PRIVATE ZLIB::ZLIB)
+else()
+    include(cmake/RadientCurl.cmake)
+    radient_fetch_curl()
+    target_link_libraries(Radient PRIVATE libcurl_static ZLIB::ZLIB)
+endif()

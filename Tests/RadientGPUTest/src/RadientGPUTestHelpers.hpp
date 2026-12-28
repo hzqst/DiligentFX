@@ -28,10 +28,17 @@
 
 #include "Assets/RadientTextureAssetManager.hpp"
 #include "GLTFResourceManager.hpp"
-#include "RadientAssets.h"
+#include "GPUTestingEnvironment.hpp"
+#include "RadientEngine.h"
 #include "RadientTypesX.hpp"
 #include "RefCntAutoPtr.hpp"
 #include "ThreadSignal.hpp"
+
+#include "gtest/gtest.h"
+
+#include <array>
+#include <cstddef>
+#include <vector>
 
 namespace Diligent
 {
@@ -41,13 +48,33 @@ struct IGPUUploadManager;
 struct IRenderDevice;
 struct IThreadPool;
 
-class RadientAssetManagerImpl;
-
 namespace Testing
 {
 
 namespace RadientGPUTest
 {
+
+// Creates a GPU-backed renderer without requiring a scene or render target.
+class RendererTestBase : public ::testing::Test
+{
+protected:
+    using Pixel = std::array<Uint8, 4>;
+
+    void CreateRenderer(Uint32 AtlasSize);
+    void TearDown() override;
+
+    static void AddMip(RadientTextureDataX& Data, const std::vector<Pixel>& Source);
+
+    GPUTestingEnvironment::ScopedReset  m_AutoReset;
+    IRenderDevice*                      m_pDevice  = nullptr;
+    IDeviceContext*                     m_pContext = nullptr;
+    RefCntAutoPtr<IRadientEngine>       m_pEngine;
+    RefCntAutoPtr<IRadientAssetManager> m_pAssets;
+    RefCntAutoPtr<IRadientRenderer>     m_pRenderer;
+};
+
+// Copies test data so the source may go out of scope before the upload.
+RefCntAutoPtr<IRadientDataBlob> MakeBlob(const void* pData, size_t Size);
 
 struct TestTextureParams
 {
@@ -136,10 +163,9 @@ void ProcessUploads(IGPUUploadManager&    UploadManager,
 
 // Waits for scene GPU resources while pumping uploads on the calling render thread.
 // The asset manager's tasks must be serviced by worker threads.
-RADIENT_STATUS WaitForSceneGPUResources(RadientAssetManagerImpl& AssetManager,
-                                        IRadientSceneAsset*      pScene,
-                                        IRenderDevice*           pDevice,
-                                        IDeviceContext*          pContext);
+RADIENT_STATUS WaitForSceneGPUResources(IRadientAssetManager& AssetManager,
+                                        IRadientSceneAsset*   pScene,
+                                        IDeviceContext*       pContext);
 
 // Returns true when the texture manager has no pending CPU-side load work.
 bool IsTextureManagerIdle(const RadientTextureAssetManagerStats& Stats);

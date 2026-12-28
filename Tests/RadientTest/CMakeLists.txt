@@ -1,15 +1,18 @@
 cmake_minimum_required (VERSION 3.10)
 
-if (PLATFORM_WEB)
-    set(CMAKE_EXECUTABLE_SUFFIX ".html")
-endif()
-
 project(RadientTest)
 
 file(GLOB_RECURSE SOURCE  src/*.*)
 
-add_executable(RadientTest ${SOURCE})
+if(PLATFORM_ANDROID)
+    add_subdirectory(android)
+    add_library(RadientTest SHARED ${SOURCE} android/TestEntry.cpp network/android/TLSTimeoutTest.cpp)
+    target_compile_definitions(RadientTest PRIVATE RADIENT_ANDROID_NETWORK_TEST=1)
+else()
+    add_executable(RadientTest ${SOURCE})
+endif()
 set_common_target_properties(RadientTest)
+configure_radient_browser_test(RadientTest)
 
 target_include_directories(RadientTest
 PRIVATE
@@ -19,16 +22,9 @@ PRIVATE
     ../RadientCommon/include
 )
 
-if (PLATFORM_WEB)  
-    set(RESOURCE_PATH "${PROJECT_SOURCE_DIR}/assets/")
-    set(HTML_TEMPLATE_FILE ${PROJECT_SOURCE_DIR}/resources/emscripten_template.html)      
-    target_link_options(RadientTest PRIVATE "SHELL: -s SINGLE_FILE -s ALLOW_MEMORY_GROWTH=1 --preload-file '${RESOURCE_PATH}@'")      
-    target_link_options(RadientTest PRIVATE "SHELL: --shell-file '${HTML_TEMPLATE_FILE}'") 
-endif()
-
 target_link_libraries(RadientTest
 PRIVATE
-    gtest_main
+    gtest
     Diligent-BuildSettings
     Diligent-TargetPlatform
     Diligent-TestFramework
@@ -38,7 +34,9 @@ PRIVATE
     Radient
     EnTT
     absl::flat_hash_map
+    absl::flat_hash_set
     absl::inlined_vector
+    absl::span
 )
 
 if (MSVC)
@@ -57,3 +55,15 @@ set_target_properties(RadientTest
 set_target_properties(RadientTest PROPERTIES
     FOLDER "DiligentFX/Tests"
 )
+
+if(PLATFORM_WEB)
+    target_sources(RadientTest PRIVATE network/RadientNetworkAssetResolverWebTest.cpp)
+elseif(ARCH EQUAL 32)
+    # cpp-httplib explicitly does not support 32-bit platforms, including Android.
+    message(STATUS "Skipping Radient HTTP-server tests: cpp-httplib does not support 32-bit platforms")
+elseif(NOT PLATFORM_WEB)
+    # Keep the test server and its optional dependencies out of production builds.
+    include(network/HttpServer.cmake)
+    target_sources(RadientTest PRIVATE network/RadientNetworkAssetResolverTest.cpp)
+    target_link_libraries(RadientTest PRIVATE httplib::httplib ZLIB::ZLIB)
+endif()

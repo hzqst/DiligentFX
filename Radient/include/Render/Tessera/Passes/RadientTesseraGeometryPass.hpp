@@ -34,15 +34,9 @@
 #include "RefCntAutoPtr.hpp"
 #include "UniqueIdentifier.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4127) // conditional expression is constant
-#    pragma warning(disable : 4702) // unreachable code
-#endif
-#include "absl/container/btree_map.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilBTreeMap.hpp"
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
+#include "absl/types/span.h"
 
 #include <array>
 #include <vector>
@@ -56,12 +50,32 @@ struct RadientDrawableSlot;
 struct RadientTesseraMorphAttachment;
 struct RadientTesseraSkinAttachment;
 
-/// Mesh geometry render pass used by shadow and forward rendering stages.
+/// Mesh geometry render pass used for G-buffer rendering and OIT layer collection.
 class RadientTesseraGeometryPass
 {
 public:
-    explicit RadientTesseraGeometryPass(bool EnableAsyncPipelineCompilation = true) noexcept;
+    // OutputFlags selects the main pass outputs available in the current view.
+    explicit RadientTesseraGeometryPass(bool                         EnableAsyncPipelineCompilation = true,
+                                        PBR_Renderer::PSO_FLAGS      OutputFlags                    = RadientTesseraGeometryRenderer::AllOutputFlags,
+                                        PBR_Renderer::RenderPassType PassType                       = PBR_Renderer::RenderPassType::Main) noexcept;
 
+    // These views display opacity or depth directly, even for blended materials.
+    static constexpr bool ShouldBypassOIT(PBR_Renderer::DebugViewType DebugView) noexcept
+    {
+        return DebugView == PBR_Renderer::DebugViewType::Transparency ||
+            DebugView == PBR_Renderer::DebugViewType::SceneDepth;
+    }
+
+    struct DrawableFilter
+    {
+        // Each word covers 64 consecutive drawable IDs, least significant bit first.
+        // IDs beyond the mask are treated as unmarked.
+        absl::Span<const Uint64> Mask;
+        bool                     IncludeMarked = true;
+    };
+
+    // Returns OK after synchronizing batches, or OUT_OF_DATE if preparation is skipped.
+    // The owner may acknowledge pending drawable changes after every active geometry pass returns OK.
     RADIENT_STATUS Prepare(RadientTesseraGeometryRenderer&    Renderer,
                            IRenderDevice*                     pDevice,
                            IDeviceContext*                    pContext,
@@ -69,23 +83,49 @@ public:
                            const RadientFrameRenderTargets&   Targets,
                            PBR_Renderer::DebugViewType        DebugView,
                            bool                               EnableIBL);
-    RADIENT_STATUS Execute(RadientTesseraGeometryRenderer&    Renderer,
-                           IRenderDevice*                     pDevice,
-                           IDeviceContext*                    pContext,
-                           IShaderResourceBinding*            pFrameSRB,
-                           PBR_Renderer::ALPHA_MODE           AlphaMode,
-                           const RadientTesseraDrawableCache& DrawableCache,
-                           const RadientFrameRenderTargets&   Targets,
-                           RadientTesseraFrameHistory&        FrameHistory);
+
+    // Discard cached drawables when the pass becomes inactive. The next Prepare rebuilds its batches.
+    void ClearBatches()
+    {
+        ResetDrawablePassData(0);
+        m_RTVFormats = {};
+    }
+
+    struct ExecutionResult
+    {
+        static const ExecutionResult OK;
+
+        // Dependent passes may use the rendered output only when PassStatus is OK.
+        RADIENT_STATUS PassStatus = RADIENT_STATUS_OK;
+
+        // Aggregates only batch and drawable issues. OK means none were reported,
+        // including when the pass stopped before processing any drawables.
+        RADIENT_STATUS DrawStatus = RADIENT_STATUS_OK;
+
+        // At least one draw was submitted, even if a later batch failed.
+        bool RenderedDrawables = false;
+    };
+
+    // Draw the selected lists into the currently bound render targets, sharing
+    // resource bindings and primitive buffer space across lists.
+    ExecutionResult Execute(RadientTesseraGeometryRenderer&       Renderer,
+                            IRenderDevice*                        pDevice,
+                            IDeviceContext*                       pContext,
+                            IShaderResourceBinding*               pFrameSRB,
+                            absl::Span<const RadientDrawListType> DrawListTypes,
+                            const RadientTesseraDrawableCache&    DrawableCache,
+                            const RadientFrameRenderTargets&      Targets,
+                            RadientTesseraFrameHistory&           FrameHistory,
+                            const DrawableFilter*                 pFilter = nullptr);
 
 private:
     static constexpr Uint32 InvalidBatchItemIndex = ~Uint32{0};
 
-    RADIENT_STATUS CreatePsoCaches(PBR_Renderer&                                                                      Renderer,
-                                   PBR_Renderer::PSO_FLAGS                                                            BaseRenderFlags,
-                                   const std::array<TEXTURE_FORMAT, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT>& RTVFormats,
-                                   TEXTURE_FORMAT                                                                     DSVFormat,
-                                   bool                                                                               UseReverseDepth);
+    void CreatePsoCaches(PBR_Renderer&                    Renderer,
+                         PBR_Renderer::PSO_FLAGS          BaseRenderFlags,
+                         absl::Span<const TEXTURE_FORMAT> RTVFormats,
+                         TEXTURE_FORMAT                   DSVFormat,
+                         bool                             UseReverseDepth);
 
     struct DrawableBatchKey
     {
@@ -105,6 +145,8 @@ private:
 
     struct DrawableBatchItem
     {
+        bool IsVisible(const DrawableFilter* pFilter) const noexcept;
+
         // Only fields consumed by Execute() are retained here, keeping the hot
         // per-batch traversal compact and independent of the full drawable slot.
         const RadientMatrix4x4*        pWorldMatrix      = nullptr;
@@ -121,6 +163,8 @@ private:
 
     struct DrawableBatch
     {
+        bool IsReady(const DrawableFilter* pFilter, RADIENT_STATUS& DrawStatus) const;
+
         IPipelineState*         pPSO                 = nullptr;
         PBR_Renderer::PSO_FLAGS PSOFlags             = PBR_Renderer::PSO_FLAG_NONE;
         Uint32                  PrimitiveAttribsSize = 0;
@@ -137,11 +181,17 @@ private:
         std::vector<DrawableBatchItem> Drawables;
     };
 
+    enum class DrawableStorage : Uint8
+    {
+        Dense,
+        Sparse
+    };
+
     struct DrawablePassData
     {
-        PBR_Renderer::ALPHA_MODE AlphaMode = PBR_Renderer::ALPHA_MODE_NUM_MODES;
-        DrawableBatchKey         BatchKey;
-        Uint32                   BatchItemIndex = InvalidBatchItemIndex;
+        RadientDrawListType DrawListType = RadientDrawListType::Invalid;
+        DrawableBatchKey    BatchKey;
+        Uint32              BatchItemIndex = InvalidBatchItemIndex;
     };
 
     struct PendingDraw
@@ -149,11 +199,16 @@ private:
         const DrawableBatch* pBatch                 = nullptr;
         Uint32               FirstDrawItem          = 0;
         Uint32               PrimitiveAttribsOffset = 0;
-        Uint32               DrawCount              = 1;
+        Uint32               DrawCount              = 0;
     };
 
     struct DrawState
     {
+        RADIENT_STATUS BindBatch(IDeviceContext* pContext, const DrawableBatch& Batch, Uint32 PrimitiveAttribsOffset);
+
+        IShaderResourceBinding* const pFrameSRB;
+        IShaderResourceBinding* const pRWOITLayersSRB;
+
         UniqueIdentifier         MaterialId            = 0;
         IShaderResourceBinding*  pMaterialSRB          = nullptr;
         IShaderResourceVariable* pPrimitiveAttribsVar  = nullptr;
@@ -163,37 +218,64 @@ private:
         IBufferSuballocator*     pIndexAllocator       = nullptr;
         Uint32                   VertexBufferMask      = 0;
         Uint32                   MaterialAttribsOffset = ~Uint32{0};
-        bool                     FrameSRBCommitted     = false;
+
+        // The frame and optional OIT layers SRBs stay bound across draw flushes
+        // and are committed only once per Execute(), on the first draw.
+        bool PassSRBsCommitted = false;
     };
 
-    RADIENT_STATUS RenderPendingDraws(IDeviceContext*         pContext,
-                                      IShaderResourceBinding* pFrameSRB,
-                                      DrawState&              State);
+    struct DrawContext;
 
+    RADIENT_STATUS DrawBatch(DrawContext& Context, const DrawableBatch& Batch, const DrawableFilter* pFilter);
+    PendingDraw*   BeginMultiDraw(DrawContext& Context, const DrawableBatch& Batch);
+    void           FlushDraws(DrawContext& Context);
+    void           ClearPendingDraws();
+    RADIENT_STATUS RenderPendingDraws(DrawContext& Context);
+
+    bool ShouldBuildBatches(RadientDrawListType Type) const noexcept;
     void SyncDrawablePassData(RadientTesseraGeometryRenderer&    Renderer,
                               const RadientTesseraDrawableCache& DrawableCache,
                               bool                               RebuildAll);
-    void UpdateDrawablePassData(RadientTesseraGeometryRenderer& Renderer,
-                                const RadientDrawableSlot&      Drawable,
-                                RadientDrawableID               DrawableID);
+    void AddDrawablePassData(RadientTesseraGeometryRenderer& Renderer,
+                             const RadientDrawableSlot&      Drawable,
+                             RadientDrawableID               DrawableID);
+    void ResetDrawablePassData(size_t SparseReserveCount);
+    void StoreDrawablePassData(RadientDrawableID DrawableID, const DrawablePassData& PassData);
     void InvalidateDrawablePassData(RadientDrawableID DrawableID);
+    void UpdateBatchItemIndex(RadientDrawableID DrawableID, Uint32 Index);
+    void RemoveDrawableFromBatch(RadientDrawableID DrawableID, const DrawablePassData& PassData);
 
 private:
     using OrderedDrawableBatchMap = absl::btree_map<DrawableBatchKey, DrawableBatch, DrawableBatchKeyLess>;
 
-    PBR_Renderer::PsoCacheAccessor m_PbrPSOCache;
+    // Keep the pixel shader outputs paired with their attachment write masks.
+    struct PipelineConfig
+    {
+        PBR_Renderer::PsoCacheAccessor PSOCache;
+        PBR_Renderer::PSO_FLAGS        OutputFlags = PBR_Renderer::PSO_FLAG_NONE;
+    };
+
+    const PBR_Renderer::PSO_FLAGS  m_OutputFlags;
+    PipelineConfig                 m_DefaultPipeline;
+    PipelineConfig                 m_TransparentPipeline;
     PBR_Renderer::PsoCacheAccessor m_WireframePSOCache;
 
-    std::vector<DrawablePassData> m_DrawablePassData;
+    // The main pass covers all drawables. OIT only tracks blended drawables,
+    // whose IDs can be sparse even in a large scene.
+    const DrawableStorage                                    m_DrawableStorage;
+    std::vector<DrawablePassData>                            m_DenseDrawablePassData;
+    absl::flat_hash_map<RadientDrawableID, DrawablePassData> m_SparseDrawablePassData;
 
     // Incremental drawable changes only move affected records between batches.
     // Execute traverses each compact drawable vector without sorting every frame.
-    std::array<OrderedDrawableBatchMap, PBR_Renderer::ALPHA_MODE_NUM_MODES> m_DrawableBatches;
-    std::vector<PendingDraw>                                                m_PendingDraws;
-    std::vector<MultiDrawItem>                                              m_MultiDrawItems;
-    std::vector<MultiDrawIndexedItem>                                       m_MultiDrawIndexedItems;
+    std::array<OrderedDrawableBatchMap, static_cast<size_t>(RadientDrawListType::Count)> m_DrawableBatches;
 
-    PBR_Renderer::PSO_FLAGS m_RenderFlags = PBR_Renderer::PSO_FLAG_NONE;
+    std::vector<PendingDraw>          m_PendingDraws;
+    std::vector<MultiDrawItem>        m_MultiDrawItems;
+    std::vector<MultiDrawIndexedItem> m_MultiDrawIndexedItems;
+
+    const PBR_Renderer::RenderPassType m_PassType;
+    PBR_Renderer::PSO_FLAGS            m_RenderFlags = PBR_Renderer::PSO_FLAG_NONE;
 
     std::array<TEXTURE_FORMAT, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT> m_RTVFormats{};
     TEXTURE_FORMAT                                                              m_DSVFormat                      = TEX_FORMAT_UNKNOWN;
@@ -202,6 +284,11 @@ private:
     bool                                                                        m_EnableIBL                      = true;
     DEVICE_FEATURE_STATE                                                        m_NativeMultiDrawSupported       = DEVICE_FEATURE_STATE_OPTIONAL;
     PBR_Renderer::DebugViewType                                                 m_DebugView                      = PBR_Renderer::DebugViewType::None;
+};
+
+inline constexpr RadientTesseraGeometryPass::ExecutionResult RadientTesseraGeometryPass::ExecutionResult::OK{
+    RADIENT_STATUS_OK,
+    RADIENT_STATUS_OK,
 };
 
 } // namespace Diligent

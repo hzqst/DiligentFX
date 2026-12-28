@@ -1,4 +1,5 @@
 #include "BasicStructures.fxh"
+#include "ShaderUtilities.fxh"
 #include "VertexProcessing.fxh"
 #include "PBR_Structures.fxh"
 #include "RenderPBR_Structures.fxh"
@@ -7,13 +8,13 @@
 //struct VSInput
 //{
 //    float3 Pos     : ATTRIB0;
-//    float3 Normal  : ATTRIB1;
+//    float3 Normal  : ATTRIB1; // float2 when packed
 //    float2 UV0     : ATTRIB2;
 //    float2 UV1     : ATTRIB3;
-//    float4 Joint0  : ATTRIB4;
+//    float4 Joint0  : ATTRIB4; // uint4 when packed
 //    float4 Weight0 : ATTRIB5;
 //    float4 Color   : ATTRIB6; // May be float3
-//    float3 Tangent : ATTRIB7;
+//    float4 Tangent : ATTRIB7; // May be float3
 //    uint VertexID  : SV_VertexID; // If USE_MORPH_TARGETS
 //};
 
@@ -26,7 +27,7 @@
 //     float3 Normal      : NORMAL;
 //     float2 UV0         : UV0;
 //     float2 UV1         : UV1;
-//     float3 Tangent     : TANGENT;
+//     float4 Tangent     : TANGENT;
 //     float4 PrevClipPos : PREV_CLIP_POS;
 // };
 
@@ -120,18 +121,29 @@ float4 GetVertexColor(float4 Color)
     return Color;
 }
 
-#if PACK_VERTEX_NORMALS
-// Reverse of PBR_Renderer::PackVertexNormal()
-float3 GetNormal(in uint PackedNormal)
+float4 GetVertexTangent(float3 Tangent)
 {
-    float3 Normal = float3(0.0, 0.0, 0.0);
-    if (PackedNormal != 0xFFFFFFFFu)
-    {
-        Normal.x = float( PackedNormal         & 0xFFFFu) / 32767.0 - 1.0;
-        Normal.y = float((PackedNormal >> 16u) & 0x7FFFu) / 16383.0 - 1.0;
-        Normal.z = sqrt(max(1.0 - dot(Normal.xy, Normal.xy), 0.0));
-        Normal.z *= (PackedNormal & 0x80000000u) != 0u ? -1.0 : 1.0;
-    }
+    return float4(Tangent, 1.0);
+}
+
+float4 GetVertexTangent(float4 Tangent)
+{
+    return Tangent;
+}
+
+#if PACK_VERTEX_NORMALS
+float3 GetNormal(in float2 PackedNormal)
+{
+    // WriteOctahedralNormals reserves this corner for zero normals.
+    if (PackedNormal.x == -1.0 && PackedNormal.y == -1.0)
+        return float3(0.0, 0.0, 0.0);
+
+    float3 Normal = UnpackOctahedralNormal(PackedNormal);
+
+#   if MAX_ACTIVE_MORPH_TARGET_COUNT > 0 && USE_MORPH_TARGETS
+    // Morph deltas require a unit base normal. Otherwise GLTF_TransformVertex normalizes it.
+    Normal = normalize(Normal);
+#   endif
     return Normal;
 }
 #else
@@ -189,7 +201,8 @@ void main(in  VSInput  VSIn,
     int PrevFirstJoint = Primitive.Transforms.Skinning.PrevFirstJoint;
     if (JointCount > 0)
     {
-        // Mesh is skinned
+        // For affine joints, the homogeneous divide in GLTF_TransformVertex
+        // cancels small deviations from unit weight sum after quantization.
         float4x4 SkinMat = 
             VSIn.Weight0.x * GetJointMatrix(int(VSIn.Joint0.x), FirstJoint) +
             VSIn.Weight0.y * GetJointMatrix(int(VSIn.Joint0.y), FirstJoint) +
@@ -233,7 +246,7 @@ void main(in  VSInput  VSIn,
 #endif
 
 #if USE_VERTEX_TANGENTS
-    float3 Tangent = VSIn.Tangent;
+    float4 Tangent = GetVertexTangent(VSIn.Tangent);
 #endif
 
 #if MAX_ACTIVE_MORPH_TARGET_COUNT > 0 && USE_MORPH_TARGETS
@@ -252,7 +265,7 @@ void main(in  VSInput  VSIn,
 #   endif
 #   if USE_VERTEX_TANGENTS
         if (MorphTarget.TangentDeltaOffset != INVALID_MORPH_TARGET_DATA_OFFSET)
-            Tangent += LoadMorphTargetDelta(MorphTarget.TangentDeltaOffset, MorphVertexIndex) * MorphTarget.Weight;
+            Tangent.xyz += LoadMorphTargetDelta(MorphTarget.TangentDeltaOffset, MorphVertexIndex) * MorphTarget.Weight;
 #   endif
     }
 
@@ -296,7 +309,10 @@ void main(in  VSInput  VSIn,
 #endif
     
 #if USE_VERTEX_TANGENTS
-    VSOut.Tangent  = normalize(mul(Tangent, float3x3(Transform[0].xyz, Transform[1].xyz, Transform[2].xyz)));
+    // A mirrored transform reverses the handedness of the tangent frame.
+    float3x3 TangentTransform = float3x3(Transform[0].xyz, Transform[1].xyz, Transform[2].xyz);
+    VSOut.Tangent.xyz = normalize(mul(Tangent.xyz, TangentTransform));
+    VSOut.Tangent.w   = Determinant3x3(TangentTransform) < 0.0 ? -Tangent.w : Tangent.w;
 #endif
 
 #ifdef USE_GL_POINT_SIZE

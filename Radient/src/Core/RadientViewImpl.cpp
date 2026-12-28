@@ -29,9 +29,13 @@
 #include "Assets/RadientTextureAssetManager.hpp"
 #include "Math/RadientMath.hpp"
 #include "Render/RadientFrameSRBCache.hpp"
+#include "Scene/RadientSceneImpl.hpp"
+#include "Scene/RadientSceneState.hpp"
 
 #include "PBR_Renderer.hpp"
 
+#include <algorithm>
+#include <optional>
 #include <utility>
 
 namespace Diligent
@@ -135,15 +139,52 @@ bool IsValidDepthOfField(const RadientDepthOfFieldDesc& DepthOfField)
         DepthOfField.BokehKernelRingDensity <= 7;
 }
 
+bool IsValidGrid(const RadientGridDesc& Grid)
+{
+    // Even disabled settings must compare equal when resubmitted to SetGrid().
+    if (!Grid.Enabled)
+    {
+        return RadientMath::IsFinite(Grid.MajorLineColor) &&
+            RadientMath::IsFinite(Grid.MinorLineColor) &&
+            RadientMath::IsFinite(Grid.LineWidth);
+    }
+    else
+    {
+        return (Grid.Flags & ~RADIENT_GRID_FLAGS_ALL) == RADIENT_GRID_FLAG_NONE &&
+            RadientMath::IsFiniteNonNegative(Grid.MajorLineColor) &&
+            RadientMath::IsFiniteNonNegative(Grid.MinorLineColor) &&
+            RadientMath::IsFinitePositive(Grid.LineWidth);
+    }
+}
+
+bool IsValidSelectionOutline(const RadientSelectionOutlineDesc& Outline)
+{
+    return RadientMath::IsFiniteNonNegative(Outline.Width) &&
+        RadientMath::IsFiniteNonNegative(Outline.VisibleColor) &&
+        Outline.VisibleColor.w <= 1.f &&
+        RadientMath::IsFiniteNonNegative(Outline.OccludedColor) &&
+        Outline.OccludedColor.w <= 1.f;
+}
+
 } // namespace
 
-RadientViewImpl::RadientViewImpl(IReferenceCounters* pRefCounters, const RadientViewDesc& Desc) :
+struct RadientViewImpl::SelectionCache
+{
+    SelectedEntitySet              Entities;
+    std::optional<RadientRevision> HierarchyRevision;
+};
+
+RadientViewImpl::RadientViewImpl(IReferenceCounters*    pRefCounters,
+                                 const RadientViewDesc& Desc,
+                                 UniqueIdentifier       RendererID) :
     TBase{pRefCounters},
+    m_RendererID{RendererID},
     m_Name{Desc.Name != nullptr ? Desc.Name : ""},
     m_Desc{Desc},
     m_pScene{Desc.pScene},
     m_pRenderTarget{Desc.pRenderTarget}
 {
+    VERIFY_EXPR(m_RendererID != 0);
     m_Desc.Name = m_Name.c_str();
     CopyEnvironment(Desc.Environment);
     CopySkybox(Desc.Skybox);
@@ -153,7 +194,7 @@ RadientViewImpl::~RadientViewImpl()
 {
 }
 
-RefCntAutoPtr<IRadientView> RadientViewImpl::Create(const RadientViewDesc& Desc)
+RefCntAutoPtr<IRadientView> RadientViewImpl::Create(const RadientViewDesc& Desc, UniqueIdentifier RendererID)
 {
     if (!IsValidClearColor(Desc.ClearColor) ||
         !IsValidDebugVisualization(Desc.DebugVisualization) ||
@@ -163,10 +204,12 @@ RefCntAutoPtr<IRadientView> RadientViewImpl::Create(const RadientViewDesc& Desc)
         !IsValidTemporalAntiAliasing(Desc.TemporalAntiAliasing) ||
         !IsValidSSAO(Desc.SSAO) ||
         !IsValidSSR(Desc.SSR) ||
-        !IsValidDepthOfField(Desc.DepthOfField))
+        !IsValidDepthOfField(Desc.DepthOfField) ||
+        !IsValidGrid(Desc.Grid) ||
+        !IsValidSelectionOutline(Desc.SelectionOutline))
         return {};
 
-    return RefCntAutoPtr<RadientViewImpl>{MakeNewRCObj<RadientViewImpl>()(Desc)};
+    return RefCntAutoPtr<RadientViewImpl>{MakeNewRCObj<RadientViewImpl>()(Desc, RendererID)};
 }
 
 const RadientViewDesc& RadientViewImpl::GetDesc() const
@@ -179,8 +222,10 @@ RADIENT_STATUS RadientViewImpl::SetScene(IRadientScene* pScene)
     if (m_pScene == pScene)
         return RADIENT_STATUS_NO_CHANGE;
 
-    m_pScene      = pScene;
-    m_Desc.pScene = m_pScene;
+    m_pScene           = pScene;
+    m_Desc.pScene      = m_pScene;
+    m_SelectedEntities = std::vector<RadientEntityID>{};
+    m_pSelectionCache.reset();
     return RADIENT_STATUS_OK;
 }
 
@@ -332,6 +377,136 @@ RADIENT_STATUS RadientViewImpl::SetDepthOfField(const RadientDepthOfFieldDesc& D
 
     m_Desc.DepthOfField = DepthOfField;
     return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientViewImpl::SetGrid(const RadientGridDesc& Grid)
+{
+    if (!IsValidGrid(Grid))
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+
+    if (m_Desc.Grid == Grid)
+        return RADIENT_STATUS_NO_CHANGE;
+
+    m_Desc.Grid = Grid;
+    return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientViewImpl::SetSelectionOutline(const RadientSelectionOutlineDesc& Outline)
+{
+    if (!IsValidSelectionOutline(Outline))
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+
+    if (m_Desc.SelectionOutline == Outline)
+        return RADIENT_STATUS_NO_CHANGE;
+
+    m_Desc.SelectionOutline = Outline;
+    // A pending selection rebuild cannot reuse this storage while the outline is inactive.
+    if (m_pSelectionCache != nullptr && !m_pSelectionCache->HierarchyRevision && !IsSelectionOutlineActive())
+        m_pSelectionCache.reset();
+    return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientViewImpl::SetSelectedEntities(const RadientEntityID* pEntities, Uint32 EntityCount)
+{
+    std::vector<RadientEntityID> Entities;
+    if (EntityCount != 0)
+    {
+        if (pEntities == nullptr || m_pScene == nullptr)
+            return RADIENT_STATUS_INVALID_ARGUMENT;
+
+        Entities.assign(pEntities, pEntities + EntityCount);
+        std::sort(Entities.begin(), Entities.end());
+        Entities.erase(std::unique(Entities.begin(), Entities.end()), Entities.end());
+
+        for (RadientEntityID Entity : Entities)
+        {
+            if (m_pScene->IsEntityAlive(Entity) != RADIENT_STATUS_OK)
+                return RADIENT_STATUS_INVALID_ARGUMENT;
+        }
+    }
+
+    if (m_SelectedEntities == Entities)
+        return RADIENT_STATUS_NO_CHANGE;
+
+    m_SelectedEntities = std::move(Entities);
+    if (m_SelectedEntities.empty() || !IsSelectionOutlineActive())
+        m_pSelectionCache.reset();
+    else if (m_pSelectionCache != nullptr)
+        m_pSelectionCache->HierarchyRevision.reset();
+    return RADIENT_STATUS_OK;
+}
+
+Uint32 RadientViewImpl::GetSelectedEntityCount() const
+{
+    return static_cast<Uint32>(m_SelectedEntities.size());
+}
+
+RADIENT_STATUS RadientViewImpl::GetSelectedEntities(Uint32 Capacity, RadientEntityID* pEntities, Uint32& NumEntitiesWritten) const
+{
+    NumEntitiesWritten = 0;
+    if (pEntities == nullptr && Capacity != 0)
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+
+    NumEntitiesWritten = std::min(Capacity, GetSelectedEntityCount());
+    if (NumEntitiesWritten != 0)
+        std::copy_n(m_SelectedEntities.begin(), NumEntitiesWritten, pEntities);
+
+    return RADIENT_STATUS_OK;
+}
+
+RadientViewImpl::ResolvedSelection RadientViewImpl::ResolveActiveSelection()
+{
+    const RadientSceneImpl* pScene = m_pScene.RawPtr<const RadientSceneImpl>();
+    VERIFY_EXPR(pScene != nullptr);
+    const RadientSceneState& State             = pScene->GetState();
+    const RadientRevision    HierarchyRevision = State.GetSceneRevisions().Hierarchy;
+    if (m_pSelectionCache != nullptr && m_pSelectionCache->HierarchyRevision == HierarchyRevision)
+        return {&m_pSelectionCache->Entities, false};
+
+    if (m_pSelectionCache == nullptr)
+        m_pSelectionCache = std::make_unique<SelectionCache>();
+
+    m_pSelectionCache->HierarchyRevision.reset();
+    SelectedEntitySet& Entities = m_pSelectionCache->Entities;
+    // Erase the entries without giving up capacity on ordinary rebuilds.
+    Entities.erase(Entities.begin(), Entities.end());
+
+    bool HasMissingRoots = false;
+    State.VisitEntitySubtrees(
+        m_SelectedEntities,
+        [&Entities](RadientEntityID Entity) { return Entities.insert(Entity).second; },
+        [&HasMissingRoots](size_t) { HasMissingRoots = true; });
+
+    if (Entities.empty())
+    {
+        m_SelectedEntities = std::vector<RadientEntityID>{};
+        m_pSelectionCache.reset();
+        return {nullptr, true};
+    }
+
+    constexpr size_t MinCapacityToCompact = 1024;
+    constexpr size_t CapacityToSizeRatio  = 8;
+
+    if (HasMissingRoots)
+    {
+        // Every live root is in the resolved set, including roots visited through a selected ancestor.
+        const std::vector<RadientEntityID>::iterator LiveRootsEnd =
+            std::remove_if(m_SelectedEntities.begin(), m_SelectedEntities.end(),
+                           [&Entities](RadientEntityID Root) { return !Entities.contains(Root); });
+        m_SelectedEntities.erase(LiveRootsEnd, m_SelectedEntities.end());
+
+        const size_t RootCapacity = m_SelectedEntities.capacity();
+        if (RootCapacity >= MinCapacityToCompact && m_SelectedEntities.size() <= RootCapacity / CapacityToSizeRatio)
+            m_SelectedEntities = std::vector<RadientEntityID>{m_SelectedEntities.begin(), m_SelectedEntities.end()};
+    }
+
+    // Keep room for ordinary edits and release peak storage after a large shrink.
+    const size_t Capacity = Entities.capacity();
+    if (Capacity >= MinCapacityToCompact && Entities.size() <= (Capacity - 1) / CapacityToSizeRatio)
+        Entities.rehash(0);
+
+    m_pSelectionCache->HierarchyRevision = HierarchyRevision;
+    return {&Entities, true};
 }
 
 RADIENT_STATUS RadientViewImpl::Prepare(PBR_Renderer&   Renderer,

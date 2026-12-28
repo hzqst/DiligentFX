@@ -25,12 +25,14 @@
  */
 
 #include "Assets/RadientFilesystemAssetResolver.hpp"
+#include "Assets/RadientAssetData.hpp"
 
 #include "FileSystem.hpp"
 #include "FileWrapper.hpp"
 #include "RefCntAutoPtr.hpp"
 
 #include <cctype>
+#include <filesystem>
 #include <string>
 #include <utility>
 #include <vector>
@@ -76,48 +78,19 @@ private:
     std::string m_ReadPath;
 };
 
-// Owns resolved bytes together with the canonical URI that identifies them.
-class RadientAssetDataImpl final : public ObjectBase<IRadientAssetData>
-{
-public:
-    using TBase = ObjectBase<IRadientAssetData>;
-
-    RadientAssetDataImpl(IReferenceCounters* pRefCounters,
-                         std::vector<Uint8>  Data,
-                         std::string         ResolvedURI) :
-        TBase{pRefCounters},
-        m_Data{std::move(Data)},
-        m_ResolvedURI{std::move(ResolvedURI)}
-    {
-    }
-
-    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientAssetData, TBase)
-
-    virtual const void* DILIGENT_CALL_TYPE GetData() const override final
-    {
-        return !m_Data.empty() ? m_Data.data() : nullptr;
-    }
-
-    virtual size_t DILIGENT_CALL_TYPE GetSize() const override final
-    {
-        return m_Data.size();
-    }
-
-    virtual const Char* DILIGENT_CALL_TYPE GetResolvedURI() const override final
-    {
-        return m_ResolvedURI.c_str();
-    }
-
-private:
-    std::vector<Uint8> m_Data;
-    std::string        m_ResolvedURI;
-};
-
 } // namespace
 
-RadientFilesystemAssetResolver::RadientFilesystemAssetResolver(IReferenceCounters* pRefCounters) :
+RadientFilesystemAssetResolver::RadientFilesystemAssetResolver(IReferenceCounters* pRefCounters, const RadientFilesystemAssetResolverCreateInfo& CreateInfo) :
     TBase{pRefCounters}
 {
+    if (CreateInfo.BaseDirectory != nullptr && CreateInfo.BaseDirectory[0] != 0)
+    {
+        // Keep dependency identities absolute so an already resolved dependency
+        // is not prefixed with the base directory again on a subsequent request.
+        m_BaseDirectory = std::filesystem::absolute(CreateInfo.BaseDirectory).string();
+        if (!FileSystem::IsSlash(m_BaseDirectory.back()))
+            m_BaseDirectory += '/';
+    }
 }
 
 bool RadientFilesystemAssetResolver::HasURIScheme(const std::string& URI)
@@ -216,14 +189,17 @@ RADIENT_STATUS RadientFilesystemAssetResolver::ResolveAssetLocation(const Radien
     if (ResolveInfo.URI == nullptr || *ResolveInfo.URI == 0)
         return RADIENT_STATUS_INVALID_ARGUMENT;
 
-    const std::string ResolvedURI = ResolveFilesystemURI(ResolveInfo.URI, ResolveInfo.BaseURI);
+    const char*       BaseURI     = ResolveInfo.BaseURI != nullptr && ResolveInfo.BaseURI[0] != 0 ?
+        ResolveInfo.BaseURI :
+        m_BaseDirectory.c_str();
+    const std::string ResolvedURI = ResolveFilesystemURI(ResolveInfo.URI, BaseURI);
     if (ResolvedURI.empty() || HasURIScheme(ResolvedURI))
         return RADIENT_STATUS_INVALID_ARGUMENT;
 
     RefCntAutoPtr<RadientFilesystemAssetLocation> pLocation{
         MakeNewRCObj<RadientFilesystemAssetLocation>()(
             ResolvedURI,
-            ResolveFilesystemPathForRead(ResolveInfo.URI, ResolveInfo.BaseURI))};
+            ResolveFilesystemPathForRead(ResolveInfo.URI, BaseURI))};
     pLocation->QueryInterface(IID_RadientAssetLocation, ppLocation);
     return *ppLocation != nullptr ? RADIENT_STATUS_OK : RADIENT_STATUS_FAILED;
 }

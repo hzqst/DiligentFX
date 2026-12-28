@@ -23,6 +23,7 @@
 //     float3 Normal   : NORMAL;
 //     float2 UV0      : UV0;
 //     float2 UV1      : UV1;
+//     float4 Tangent  : TANGENT;
 // };
 
 #include "PSOutputStruct.generated"
@@ -40,15 +41,7 @@
 #   define ALLOW_DEBUG_VIEW 0
 #endif
 
-#ifndef ENABLE_TRANSMISSION_COMPOSITE
-#   define ENABLE_TRANSMISSION_COMPOSITE 0
-#endif
-
 #include "PBR_Textures.fxh"
-
-#if ENABLE_TRANSMISSION_COMPOSITE
-Texture2D g_TransmissionSceneColor;
-#endif
 
 cbuffer cbFrameAttribs
 {
@@ -74,6 +67,13 @@ cbuffer cbMaterialAttribs
 {
     PBRMaterialShaderInfo g_Material;
 }
+
+#if ENABLE_TRANSMISSION
+#   include "PBR_Transmission.fxh"
+
+Texture2D g_TransmissionBuffer;
+#   define g_TransmissionBuffer_sampler g_LinearClampSampler
+#endif
 
 #if ENABLE_SHADOWS
 Texture2DArray<float>  g_ShadowMap;
@@ -112,8 +112,9 @@ NormalMapUVInfo GetNormalMapUVInfo(in VSOutput VSOut, in PBRMaterialTextureAttri
 {
     NormalMapUVInfo UVInfo;
     
+    // Keep -1 for a missing normal map, but use UV0 to reconstruct the anisotropy frame.
     UVInfo.Selector = UnpackPBRMaterialTextureUVSelector(TexAttribs.PackedProps);
-    UVInfo.UV       = SelectUV(VSOut, UVInfo.Selector);
+    UVInfo.UV       = SelectUV(VSOut, max(UVInfo.Selector, 0.0));
 
 #if ENABLE_TEXCOORD_TRANSFORM
     UVInfo.UV = TransformUV(UVInfo.UV, TexAttribs);
@@ -145,6 +146,7 @@ NormalMapUVInfo GetNormalMapUVInfo(in VSOutput VSOut, in PBRMaterialTextureAttri
 
 BaseLayerShadingInfo ReadBaseLayerProperties(in VSOutput              VSOut,
                                              in PBRMaterialShaderInfo Material,
+                                             in TextureMipBias        MipBias,
                                              in float4                BaseColor,
                                              in PerturbNormalInfo     NormalInfo,
                                              in NormalMapUVInfo       NMUVInfo,
@@ -152,9 +154,9 @@ BaseLayerShadingInfo ReadBaseLayerProperties(in VSOutput              VSOut,
 {
     BaseLayerShadingInfo Base;
     
-    float3 TSNormal     = GetMicroNormal(Material, NMUVInfo.UV, NMUVInfo.SmoothUV, NMUVInfo.dUV_dx, NMUVInfo.dUV_dy, g_Frame.Renderer.MipBias);
-    float4 PhysicalDesc = GetPhysicalDesc(VSOut, Material, g_Frame.Renderer.MipBias);
-    float4 Specular     = GetSpecular(VSOut, Material, g_Frame.Renderer.MipBias);
+    float3 TSNormal     = GetMicroNormal(Material, NMUVInfo.UV, NMUVInfo.SmoothUV, NMUVInfo.dUV_dx, NMUVInfo.dUV_dy, MipBias);
+    float4 PhysicalDesc = GetPhysicalDesc(VSOut, Material, MipBias);
+    float4 Specular     = GetSpecular(VSOut, Material, MipBias);
     
     PBRMaterialBasicAttribs BasicAttribs = Material.Basic;
     if (BasicAttribs.Workflow == PBR_WORKFLOW_SPECULAR_GLOSSINESS)
@@ -165,22 +167,29 @@ BaseLayerShadingInfo ReadBaseLayerProperties(in VSOutput              VSOut,
         // TEX_COLOR_CONVERSION_MODE_NONE or TEX_COLOR_CONVERSION_MODE_SRGB_TO_LINEAR.
         PhysicalDesc.rgb = FastSRGBToLinear(PhysicalDesc.rgb);
 
-        PhysicalDesc.r *= BasicAttribs.SpecularFactorR;
-        PhysicalDesc.g *= BasicAttribs.SpecularFactorG;
-        PhysicalDesc.b *= BasicAttribs.SpecularFactorB;
+        PhysicalDesc.r *= BasicAttribs.IOR_or_SpecularFactorR;
+        PhysicalDesc.g *= BasicAttribs.Unused_or_SpecularFactorG;
+        PhysicalDesc.b *= BasicAttribs.Unused_or_SpecularFactorB;
 
-        // RoughnessFactor stores glossiness factor for this workflow.
-        PhysicalDesc.a *= BasicAttribs.RoughnessFactor;
+        PhysicalDesc.a *= BasicAttribs.RoughnessFactor_or_GlossinessFactor;
+
+        Base.Srf = GetSurfaceReflectanceSG(BaseColor.rgb, PhysicalDesc.rgb, PhysicalDesc.a, Base.Metallic);
     }
-    else if (BasicAttribs.Workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
+    else
     {
-        // PhysicalDesc should already be in linear space
-        PhysicalDesc.g = saturate(PhysicalDesc.g * BasicAttribs.RoughnessFactor);
-        PhysicalDesc.b = saturate(PhysicalDesc.b * BasicAttribs.MetallicFactor);
+        float BaseDielectricF0 = PBR_DEFAULT_DIELECTRIC_F0;
+        // Unlit materials use the unscaled physical description.
+        if (BasicAttribs.Workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
+        {
+            BaseDielectricF0 = GetBaseDielectricF0(BasicAttribs.IOR_or_SpecularFactorR);
+            PhysicalDesc.g *= BasicAttribs.RoughnessFactor_or_GlossinessFactor;
+            PhysicalDesc.b = saturate(PhysicalDesc.b * BasicAttribs.MetallicFactor);
+        }
+
+        Base.Metallic = PhysicalDesc.b;
+        Base.Srf      = GetSurfaceReflectanceMR(BaseColor.rgb, Base.Metallic, saturate(PhysicalDesc.g),
+                                                BaseDielectricF0, Specular.rgb, Specular.a);
     }
-    Base.Metallic = 0.0;
-    Base.Srf = GetSurfaceReflectance(BasicAttribs.Workflow, BaseColor, PhysicalDesc,
-                                     Specular.rgb, Specular.a, Base.Metallic);
 #if ENABLE_SPECULAR
     Base.SpecularColorFactor = Specular.rgb;
     Base.SpecularFactor      = Specular.a;
@@ -200,15 +209,16 @@ BaseLayerShadingInfo ReadBaseLayerProperties(in VSOutput              VSOut,
 #if ENABLE_CLEAR_COAT
 ClearcoatShadingInfo ReadClearcoatLayerProperties(in VSOutput              VSOut,
                                                   in PBRMaterialShaderInfo Material,
+                                                  in TextureMipBias        MipBias,
                                                   in PerturbNormalInfo     NormalInfo,
                                                   in NormalMapUVInfo       NMUVInfo)
 {
     ClearcoatShadingInfo Clearcoat;
 
-    Clearcoat.Factor  = GetClearcoatFactor(VSOut, Material, g_Frame.Renderer.MipBias);
+    Clearcoat.Factor  = GetClearcoatFactor(VSOut, Material, MipBias);
 
-    float  ClearCoatRoughness = GetClearcoatRoughness(VSOut, Material, g_Frame.Renderer.MipBias);
-    float3 ClearCoatNormal    = GetClearcoatNormal(Material, NMUVInfo.UV, NMUVInfo.SmoothUV, NMUVInfo.dUV_dx, NMUVInfo.dUV_dy, g_Frame.Renderer.MipBias);
+    float  ClearCoatRoughness = GetClearcoatRoughness(VSOut, Material, MipBias);
+    float3 ClearCoatNormal    = GetClearcoatNormal(Material, NMUVInfo.UV, NMUVInfo.SmoothUV, NMUVInfo.dUV_dx, NMUVInfo.dUV_dy, MipBias);
     
     float IOR = 1.5;
     Clearcoat.Srf = GetSurfaceReflectanceClearCoat(ClearCoatRoughness, IOR);
@@ -235,12 +245,14 @@ ClearcoatShadingInfo ReadClearcoatLayerProperties(in VSOutput              VSOut
 
 #if ENABLE_SHEEN
 SheenShadingInfo ReadSheenLayerProperties(in VSOutput              VSOut, 
-                                          in PBRMaterialShaderInfo Material)
+                                          in PBRMaterialShaderInfo Material,
+                                          in TextureMipBias        MipBias)
 {
     SheenShadingInfo Sheen;
     
-    Sheen.Color     = GetSheenColor(VSOut, Material, g_Frame.Renderer.MipBias);
-    Sheen.Roughness = GetSheenRoughness(VSOut, Material, g_Frame.Renderer.MipBias);
+    Sheen.Color              = GetSheenColor(VSOut, Material, MipBias);
+    Sheen.Roughness          = GetSheenRoughness(VSOut, Material, MipBias);
+    Sheen.DirectionalAlbedoV = 0.0;
 
     return Sheen;
 }
@@ -249,6 +261,7 @@ SheenShadingInfo ReadSheenLayerProperties(in VSOutput              VSOut,
 #if ENABLE_IRIDESCENCE
 IridescenceShadingInfo ReadIridescenceProperties(in    VSOutput              VSOut,
                                                  in    PBRMaterialShaderInfo Material,
+                                                 in    TextureMipBias        MipBias,
                                                  inout BaseLayerShadingInfo  BaseLayer,
                                                  in    float3                BaseColor)
 {
@@ -258,26 +271,23 @@ IridescenceShadingInfo ReadIridescenceProperties(in    VSOutput              VSO
     if (Material.Iridescence.Factor <= 0.0)
         return Iridescence;
 
-    float IridescenceFactor = GetIridescence(VSOut, Material, g_Frame.Renderer.MipBias);
+    float IridescenceFactor = GetIridescence(VSOut, Material, MipBias);
+    // This branch can cause divergent control flow at mask edges, leaving UV derivatives
+    // undefined for the thickness lookup. Sampling thickness before the branch significantly
+    // slowed shading on materials with sparse iridescence masks.
     if (IridescenceFactor <= 0.0)
         return Iridescence;
 
-    Iridescence.Thickness = GetIridescenceThickness(VSOut, Material, g_Frame.Renderer.MipBias);
+    Iridescence.Thickness = GetIridescenceThickness(VSOut, Material, MipBias);
     if (Iridescence.Thickness <= 0.0)
         return Iridescence;
 
-    float3 DielectricF0 = BaseLayer.Srf.Reflectance0;
-    float3 MetallicF0   = BaseLayer.Srf.Reflectance0;
-    if (Material.Basic.Workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS)
-    {
-        DielectricF0 = float3(0.04, 0.04, 0.04);
-        MetallicF0   = BaseColor;
-    }
+    // Specular-glossiness has a single base reflectance regardless of the estimated metallic factor.
+    float Metallic = Material.Basic.Workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS ? BaseLayer.Metallic : 0.0;
 
-    float3 FresnelDielectric = EvalIridescence(1.0, Material.Iridescence.IOR, BaseLayer.NdotV, Iridescence.Thickness, DielectricF0);
-    float3 FresnelMetallic   = EvalIridescence(1.0, Material.Iridescence.IOR, BaseLayer.NdotV, Iridescence.Thickness, MetallicF0);
-
-    BaseLayer.Srf.IridescenceFresnel = lerp(FresnelDielectric, FresnelMetallic, BaseLayer.Metallic);
+    BaseLayer.Srf.IridescenceFresnel = EvalIridescence(1.0, Material.Iridescence.IOR, BaseLayer.NdotV,
+                                                      Iridescence.Thickness, BaseLayer.Srf.DielectricF0, BaseColor, Metallic,
+                                                      BaseLayer.Srf.DielectricIridescenceFresnel);
     BaseLayer.Srf.IridescenceFactor  = IridescenceFactor;
 
     return Iridescence;
@@ -287,11 +297,12 @@ IridescenceShadingInfo ReadIridescenceProperties(in    VSOutput              VSO
 #if ENABLE_ANISOTROPY
 AnisotropyShadingInfo ReadAnisotropyProperties(in VSOutput              VSOut,
                                                in PBRMaterialShaderInfo Material,
+                                               in TextureMipBias        MipBias,
                                                in BaseLayerShadingInfo  BaseLayer,
                                                in PerturbNormalInfo     NormalInfo,
                                                in NormalMapUVInfo       NMUVInfo)
 {
-    float3 PackedAnisotropy = GetAnisotropy(VSOut, Material, g_Frame.Renderer.MipBias);
+    float3 PackedAnisotropy = GetAnisotropy(VSOut, Material, MipBias);
 
     float2 RotationCS = float2(cos(Material.Anisotropy.Rotation), sin(Material.Anisotropy.Rotation));
 
@@ -304,12 +315,14 @@ AnisotropyShadingInfo ReadAnisotropyProperties(in VSOutput              VSOut,
     Anisotropy.Direction = Direction;
     Anisotropy.Strength  = PackedAnisotropy.z;
     
-    float3 Tangent;
+    // Decode the direction in the geometric frame before rotating it to the shading normal.
+    float3 Axis;
 #   if USE_VERTEX_TANGENTS
     {
         float3 SurfaceNormal = NormalInfo.Normal * NormalInfo.Face;
-        Tangent = normalize(VSOut.Tangent - SurfaceNormal * dot(SurfaceNormal, VSOut.Tangent));
-        Tangent *= NormalInfo.Face;
+        float3 Tangent       = normalize(VSOut.Tangent.xyz - SurfaceNormal * dot(SurfaceNormal, VSOut.Tangent.xyz));
+        float3 Bitangent     = cross(SurfaceNormal, Tangent) * VSOut.Tangent.w;
+        Axis = (Direction.x * Tangent + Direction.y * Bitangent) * NormalInfo.Face;
     }
 #   else
     {
@@ -320,26 +333,32 @@ AnisotropyShadingInfo ReadAnisotropyProperties(in VSOutput              VSOut,
         float d = NMUVInfo.dUV_dx.x * NMUVInfo.dUV_dy.y - NMUVInfo.dUV_dy.x * NMUVInfo.dUV_dx.y;
         if (d != 0.0)
         {
-            Tangent = PerturbNormal(NormalInfo,
-                                    NMUVInfo.dUV_dx,
-                                    NMUVInfo.dUV_dy,
-                                    float3(1.0, 0.0, 0.0),
-                                    true);
+            // Anisotropy and the normal map share the same tangent frame.
+            Axis = PerturbNormal(NormalInfo,
+                                 NMUVInfo.dUV_dx,
+                                 NMUVInfo.dUV_dy,
+                                 float3(Direction, 0.0),
+                                 true);
         }
         else
         {
-            float3 UnusedBitangent;
-            BasisFromNormal(NormalInfo.Normal, Tangent, UnusedBitangent);
+            float3 Tangent, Bitangent;
+            BasisFromNormal(NormalInfo.Normal, Tangent, Bitangent);
+            Axis = Direction.x * Tangent - Direction.y * Bitangent * NormalInfo.Face;
         }
     }
 #   endif
 
-    // Anisotropy is defined in the geometric tangent frame. Keep this frame
-    // independent of normal-map detail and renormalize it after interpolation.
-    float3 Bitangent = cross(NormalInfo.Normal, Tangent) * NormalInfo.Face;
+#   if USE_NORMAL_MAP
+    // Apply the shortest rotation from the geometric normal to the shading normal.
+    // Unlike projection, this preserves the axis even when it aligns with the new normal.
+    // The normal map has nonnegative Z, so the denominator is at least one.
+    float3 N = BaseLayer.Normal;
+    Axis -= (NormalInfo.Normal + N) * (dot(Axis, N) / (1.0 + dot(NormalInfo.Normal, N)));
+#   endif
 
-    Anisotropy.Tangent   = normalize(Direction.x * Tangent + Direction.y * Bitangent);
-    Anisotropy.Bitangent = cross(NormalInfo.Normal, Anisotropy.Tangent);
+    Anisotropy.Tangent   = normalize(Axis);
+    Anisotropy.Bitangent = cross(BaseLayer.Normal, Anisotropy.Tangent);
 
     // Roughness along the anisotropy bitangent is the material roughness, while the tangent roughness increases with anisotropy.
     Anisotropy.AlphaRoughnessT = lerp(BaseLayer.Srf.PerceptualRoughness * BaseLayer.Srf.PerceptualRoughness, 1.0, Anisotropy.Strength * Anisotropy.Strength);
@@ -351,18 +370,19 @@ AnisotropyShadingInfo ReadAnisotropyProperties(in VSOutput              VSOut,
 
 SurfaceShadingInfo GetSurfaceShadingInfo(in VSOutput              VSOut,
                                          in PBRMaterialShaderInfo Material,
+                                         in TextureMipBias        MipBias,
                                          in float4                BaseColor,
                                          in PerturbNormalInfo     NormalInfo,
                                          in NormalMapUVInfo       NMUVInfo,
                                          in NormalMapUVInfo       ClearCoatNMUVInfo)
 {
     SurfaceShadingInfo Shading;
-    
+
     Shading.Pos       = VSOut.WorldPos.xyz;
-    Shading.View      = normalize(g_Frame.Camera.f4Position.xyz - VSOut.WorldPos.xyz); // Direction from surface point to camera
-    Shading.BaseLayer = ReadBaseLayerProperties(VSOut, Material, BaseColor, NormalInfo, NMUVInfo, Shading.View);
-    Shading.Occlusion = GetOcclusion(VSOut, Material, g_Frame.Renderer.MipBias);
-    Shading.Emissive  = GetEmissive(VSOut, Material, g_Frame.Renderer.MipBias);
+    Shading.View      = GetViewDirectionWS(Shading.Pos, g_Frame.Camera.f4Position.xyz, g_Frame.Camera.mViewInv, g_Frame.Camera.mProj);
+    Shading.BaseLayer = ReadBaseLayerProperties(VSOut, Material, MipBias, BaseColor, NormalInfo, NMUVInfo, Shading.View);
+    Shading.Occlusion = GetOcclusion(VSOut, Material, MipBias);
+    Shading.Emissive  = GetEmissive(VSOut, Material, MipBias);
 
     Shading.IBLScale  = g_Frame.Renderer.IBLScale.rgb;
     Shading.Occlusion = lerp(1.0, Shading.Occlusion, g_Frame.Renderer.OcclusionStrength);
@@ -370,41 +390,127 @@ SurfaceShadingInfo GetSurfaceShadingInfo(in VSOutput              VSOut,
 
 #   if ENABLE_CLEAR_COAT
     {
-        Shading.Clearcoat = ReadClearcoatLayerProperties(VSOut, Material, NormalInfo, ClearCoatNMUVInfo); 
+        Shading.Clearcoat = ReadClearcoatLayerProperties(VSOut, Material, MipBias, NormalInfo, ClearCoatNMUVInfo);
     }
 #   endif
     
 #   if ENABLE_SHEEN
     {    
-        Shading.Sheen = ReadSheenLayerProperties(VSOut, Material);
+        Shading.Sheen = ReadSheenLayerProperties(VSOut, Material, MipBias);
     }
 #   endif
     
 #   if ENABLE_ANISOTROPY
     {
-        Shading.Anisotropy = ReadAnisotropyProperties(VSOut, Material, Shading.BaseLayer, NormalInfo, NMUVInfo);
+        Shading.Anisotropy = ReadAnisotropyProperties(VSOut, Material, MipBias, Shading.BaseLayer, NormalInfo, NMUVInfo);
     }
 #   endif
     
 #   if ENABLE_IRIDESCENCE
     {
-        Shading.Iridescence = ReadIridescenceProperties(VSOut, Material, Shading.BaseLayer, BaseColor.rgb);
+        Shading.Iridescence = ReadIridescenceProperties(VSOut, Material, MipBias, Shading.BaseLayer, BaseColor.rgb);
     }
 #   endif
     
 #   if ENABLE_TRANSMISSION
     {
-        Shading.Transmission = GetTransmission(VSOut, Material, g_Frame.Renderer.MipBias);
+        Shading.Transmission = Material.Basic.Workflow == PBR_WORKFLOW_METALLIC_ROUGHNESS ?
+            GetTransmission(VSOut, Material, MipBias) : 0.0;
     }
 #   endif
     
 #   if ENABLE_VOLUME
     {
-        Shading.VolumeThickness = GetVolumeThickness(VSOut, Material, g_Frame.Renderer.MipBias);
+        Shading.VolumeThickness = GetVolumeThickness(VSOut, Material, MipBias);
     }
 #   endif
     
     return Shading;
+}
+
+#if USE_PUNCTUAL_LIGHTS
+void ApplyPunctualLights(in    SurfaceShadingInfo  Shading,
+                         in    int                 LightCount,
+                         inout SurfaceLightingInfo SrfLighting)
+{
+    for (int i = 0; i < LightCount; ++i)
+    {
+#       if defined(D3DCOMPILER)
+            // FXC can expand Lights[i] into a selection across all light slots on every iteration.
+            // The redundant min() makes FXC use dynamic constant buffer indexing instead.
+            int LightIndex = min(i, LightCount - 1);
+#       else
+            int LightIndex = i;
+#       endif
+        ApplyPunctualLight(
+            Shading,
+            g_Frame.Lights[LightIndex],
+#           if ENABLE_SHEEN
+                g_PreintegratedSheen,
+                g_PreintegratedSheen_sampler,
+#           endif
+#           if ENABLE_SHADOWS
+                g_ShadowMap,
+                g_ShadowMap_sampler,
+                g_Frame.ShadowMaps[max(g_Frame.Lights[LightIndex].ShadowMapIndex, 0)],
+#           endif
+            SrfLighting);
+    }
+}
+#endif
+
+#if ENABLE_TRANSMISSION
+void ApplyTransmission(in    VSOutput            VSOut,
+                       in    float3              BaseColor,
+                       in    SurfaceShadingInfo  Shading,
+                       inout SurfaceLightingInfo SrfLighting)
+{
+    float TransmissionWeight = GetTransmissionWeight(Shading, SrfLighting);
+    if (TransmissionWeight > 0.0)
+    {
+        SrfLighting.TransmittedRadiance = TransmissionWeight *
+            GetTransmittedRadiance(Shading, BaseColor, VSOut.ClipPos.xy, PRIMITIVE.Transforms.NodeMatrix,
+                                   g_TransmissionBuffer, g_TransmissionBuffer_sampler, g_Frame.Renderer.TransmissionBufferLastMip);
+    }
+}
+#endif
+
+void AccumulateLighting(in    VSOutput            VSOut,
+                        in    float3              BaseColor,
+                        in    SurfaceShadingInfo  Shading,
+                        inout SurfaceLightingInfo SrfLighting)
+{
+    int LightCount = min(g_Frame.Renderer.LightCount, PBR_MAX_LIGHTS);
+#if !USE_IBL && !ENABLE_TRANSMISSION
+    if (LightCount <= 0)
+        return;
+#endif
+
+#if ENABLE_SHEEN
+    // Share one view-dependent lookup across punctual lights, IBL and transmission.
+    Shading.Sheen.DirectionalAlbedoV = SamplePreintegratedSheenBRDF(
+        g_PreintegratedSheen, g_PreintegratedSheen_sampler, Shading.BaseLayer.NdotV, Shading.Sheen.Roughness);
+#endif
+
+#if USE_PUNCTUAL_LIGHTS
+    ApplyPunctualLights(Shading, LightCount, SrfLighting);
+#endif
+
+#if USE_IBL
+    ApplyIBL(Shading, float(g_Frame.Renderer.PrefilteredCubeLastMip), g_Frame.Renderer.EnvironmentRotation,
+             g_PreintegratedGGX,  g_PreintegratedGGX_sampler,
+             g_IrradianceMap,     g_IrradianceMap_sampler,
+             g_PrefilteredEnvMap, g_PrefilteredEnvMap_sampler,
+#            if ENABLE_SHEEN
+                 g_PrefilteredSheenEnvMap, g_PrefilteredSheenEnvMap_sampler,
+#            endif
+             SrfLighting);
+#endif
+
+    // Only fully shaded views have an opaque scene buffer.
+#if ENABLE_TRANSMISSION && (DEBUG_VIEW == DEBUG_VIEW_NONE || DEBUG_VIEW == DEBUG_VIEW_WHITE_BASE_COLOR)
+    ApplyTransmission(VSOut, BaseColor, Shading, SrfLighting);
+#endif
 }
 
 #if LOADING_ANIMATION != LOADING_ANIMATION_NONE
@@ -470,7 +576,8 @@ float GetOITTransmittance(float Depth, uint2 Pos)
 PSOutput main(in VSOutput VSOut,
               in bool     IsFrontFace : SV_IsFrontFace)
 {
-    float4 BaseColor = GetBaseColor(VSOut, g_Material, g_Frame.Renderer.MipBias, PRIMITIVE.FallbackColor);
+    TextureMipBias MipBias   = GetTextureMipBias(g_Frame.Renderer.MipBias);
+    float4         BaseColor = GetBaseColor(VSOut, g_Material, MipBias, PRIMITIVE.FallbackColor);
 
 #if USE_VERTEX_NORMALS
     float3 MeshNormal = VSOut.Normal;
@@ -506,23 +613,12 @@ PSOutput main(in VSOutput VSOut,
 #   endif
 
     PBRMaterialBasicAttribs BasicAttribs = g_Material.Basic;
-    float CoverageAlpha = BaseColor.a;
-    if (BasicAttribs.AlphaMode == PBR_ALPHA_MODE_OPAQUE)
-    {
-        CoverageAlpha = 1.0;
-    }
-
 #   if PBR_ALPHA_MODE == PBR_ALPHA_MODE_MASK
-    if (CoverageAlpha < BasicAttribs.AlphaMaskCutoff)
+    if (BaseColor.a < BasicAttribs.AlphaMaskCutoff)
     {
         discard;
     }
 #   endif
-    if (BasicAttribs.AlphaMode == PBR_ALPHA_MODE_MASK)
-    {
-        // Surviving masked fragments have full coverage.
-        CoverageAlpha = 1.0;
-    }
 
 #   if DEBUG_VIEW == DEBUG_VIEW_WHITE_BASE_COLOR
     {
@@ -530,72 +626,23 @@ PSOutput main(in VSOutput VSOut,
     }
 #   endif
 
-    SurfaceShadingInfo Shading = GetSurfaceShadingInfo(VSOut, g_Material, BaseColor, NormalInfo, NMUVInfo, ClearCoatNMUVInfo);
+    SurfaceShadingInfo Shading = GetSurfaceShadingInfo(VSOut, g_Material, MipBias, BaseColor, NormalInfo, NMUVInfo, ClearCoatNMUVInfo);
     SurfaceLightingInfo SrfLighting = GetDefaultSurfaceLightingInfo();
 
-    float4 OutColor;
+    ResolvedLighting Resolved;
     if (BasicAttribs.Workflow != PBR_WORKFLOW_UNLIT)
     {
-#       if defined(PBR_MAX_LIGHTS) && PBR_MAX_LIGHTS > 0
-        {
-            int LightCount = min(g_Frame.Renderer.LightCount, PBR_MAX_LIGHTS);
-            for (int i = 0; i < LightCount; ++i)
-            {
-                ApplyPunctualLight(
-                    Shading,
-                    g_Frame.Lights[i],
-#                   if ENABLE_SHEEN
-                        g_PreintegratedSheen,
-                        g_PreintegratedSheen_sampler,
-#                   endif
-#                   if ENABLE_SHADOWS
-                        g_ShadowMap,
-                        g_ShadowMap_sampler,
-                        g_Frame.ShadowMaps[max(g_Frame.Lights[i].ShadowMapIndex, 0)],
-#                   endif
-                    SrfLighting);
-            }
-        }
-#       endif
-        
-#       if USE_IBL
-        {
-            ApplyIBL(Shading, float(g_Frame.Renderer.PrefilteredCubeLastMip), g_Frame.Renderer.EnvironmentRotation,
-                     g_PreintegratedGGX,  g_PreintegratedGGX_sampler,
-                     g_IrradianceMap,     g_IrradianceMap_sampler,
-                     g_PrefilteredEnvMap, g_PrefilteredEnvMap_sampler,
-#                    if ENABLE_SHEEN
-                         g_PreintegratedSheen, g_PreintegratedSheen_sampler,
-                         g_PrefilteredSheenEnvMap, g_PrefilteredSheenEnvMap_sampler,
-#                    endif
-                     SrfLighting);
-        }
-#       endif
-        
-        OutColor.rgb = ResolveLighting(Shading, SrfLighting);
-#       if ENABLE_TRANSMISSION && ENABLE_TRANSMISSION_COMPOSITE
-        {
-            float2 ScreenUV = VSOut.ClipPos.xy * g_Frame.Camera.f4ViewportSize.zw;
-            // Use the view's mip count supplied by the CPU: GLSL conversion may
-            // substitute zero for textureQueryLevels on supported GL profiles.
-            float  MaxMip   = g_Material.Transmission.SceneColorMaxMip;
-            float  LOD      = saturate(Shading.BaseLayer.Srf.PerceptualRoughness) * MaxMip;
-            float3 Transmitted = g_TransmissionSceneColor.SampleLevel(g_LinearClampSampler, ScreenUV, LOD).rgb * BaseColor.rgb;
-
-            float IOR = max(g_Material.Transmission.IOR, 1.0);
-            float F0  = (IOR - 1.0) / (IOR + 1.0);
-            F0 *= F0;
-            float Fresnel = SchlickReflection(Shading.BaseLayer.NdotV, F0, 1.0);
-
-            OutColor.rgb += Transmitted * Shading.Transmission * (1.0 - Fresnel);
-        }
-#       endif
-        OutColor.a = CoverageAlpha;
+        AccumulateLighting(VSOut, BaseColor.rgb, Shading, SrfLighting);
+        Resolved = ResolveLighting(Shading, SrfLighting);
     }
     else
     {
-        OutColor = float4(BaseColor.rgb, CoverageAlpha);
+        Resolved.Color                = BaseColor.rgb;
+        Resolved.SpecularIBL          = float3(0.0, 0.0, 0.0);
+        Resolved.SpecularIBLResponse  = float3(0.0, 0.0, 0.0);
+        Resolved.ClearcoatAttenuation = 1.0;
     }
+    float4 OutColor = float4(Resolved.Color, BaseColor.a);
 
 #if ENABLE_TONE_MAPPING
     {
@@ -614,9 +661,9 @@ PSOutput main(in VSOutput VSOut,
     float Transmittance = 1.0;
     if (BasicAttribs.AlphaMode == PBR_ALPHA_MODE_BLEND)
     {
-        OutColor.rgb *= CoverageAlpha;
+        OutColor.rgb *= BaseColor.a;
 #if NUM_OIT_LAYERS > 0
-        if (CoverageAlpha > OIT_OPACITY_THRESHOLD)
+        if (BaseColor.a > OIT_OPACITY_THRESHOLD)
         {
             float D = VSOut.ClipPos.z;
             if (g_Frame.Camera.fNearPlaneDepth > g_Frame.Camera.fFarPlaneDepth)
@@ -700,7 +747,11 @@ PSOutput main(in VSOutput VSOut,
 #endif
 
     OutColor.rgb *= Transmittance;
-    OutColor.a = CoverageAlpha;
+    if (BasicAttribs.AlphaMode != PBR_ALPHA_MODE_BLEND)
+    {
+        // Write 1.0 alpha to indicate full opacity
+        OutColor.a = 1.0;
+    }
  
 #if CONVERT_OUTPUT_TO_SRGB
     {

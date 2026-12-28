@@ -26,16 +26,22 @@
 
 #pragma once
 
-#include "RadientRenderer.h"
+#include "RadientRenderTarget.h"
+#include "RadientView.h"
 #include "ObjectBase.hpp"
 #include "RefCntAutoPtr.hpp"
+#include "UniqueIdentifier.hpp"
+
+#include "Utilities/RadientAbseilFlatHashSet.hpp"
 
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Diligent
 {
 
+struct IDeviceContext;
 struct RadientTextureSamplingInfo;
 
 class PBR_Renderer;
@@ -46,12 +52,16 @@ class RadientViewImpl final : public ObjectBase<IRadientView>
 public:
     using TBase = ObjectBase<IRadientView>;
 
-    RadientViewImpl(IReferenceCounters* pRefCounters, const RadientViewDesc& Desc);
+    RadientViewImpl(IReferenceCounters*    pRefCounters,
+                    const RadientViewDesc& Desc,
+                    UniqueIdentifier       RendererID);
     ~RadientViewImpl();
 
     IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientView, TBase)
 
-    static RefCntAutoPtr<IRadientView> Create(const RadientViewDesc& Desc);
+    static RefCntAutoPtr<IRadientView> Create(const RadientViewDesc& Desc, UniqueIdentifier RendererID);
+
+    UniqueIdentifier GetRendererID() const noexcept { return m_RendererID; }
 
     virtual const RadientViewDesc& DILIGENT_CALL_TYPE GetDesc() const override final;
 
@@ -83,6 +93,37 @@ public:
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetDepthOfField(const RadientDepthOfFieldDesc& DepthOfField) override final;
 
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetGrid(const RadientGridDesc& Grid) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetSelectionOutline(const RadientSelectionOutlineDesc& Outline) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetSelectedEntities(const RadientEntityID* pEntities, Uint32 EntityCount) override final;
+
+    virtual Uint32 DILIGENT_CALL_TYPE GetSelectedEntityCount() const override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetSelectedEntities(Uint32           Capacity,
+                                                                  RadientEntityID* pEntities,
+                                                                  Uint32&          NumEntitiesWritten) const override final;
+
+    using SelectedEntitySet = absl::flat_hash_set<RadientEntityID>;
+    struct ResolvedSelection
+    {
+        // Borrowed until the next rebuild, selection change, or scene change.
+        const SelectedEntitySet* pEntities = nullptr;
+
+        // True if this call rebuilt the resolved selection, even if the result was empty.
+        // False on a cache hit or when resolution was skipped.
+        bool Rebuilt = false;
+    };
+
+    ResolvedSelection ResolveSelection()
+    {
+        if (m_SelectedEntities.empty() || !IsSelectionOutlineActive())
+            return {};
+
+        return ResolveActiveSelection();
+    }
+
     // Lazily creates the view-owned IBL cubemaps and refreshes their contents
     // when the environment changes.
     RADIENT_STATUS Prepare(PBR_Renderer&   Renderer,
@@ -94,6 +135,17 @@ public:
     ITextureView*        GetPrefilteredSheenEnvMapSRV() const noexcept;
 
 private:
+    struct SelectionCache;
+
+    bool IsSelectionOutlineActive() const noexcept
+    {
+        const RadientSelectionOutlineDesc& Outline = m_Desc.SelectionOutline;
+        return Outline.Enabled && Outline.Width != 0 &&
+            (Outline.VisibleColor.w != 0 || Outline.OccludedColor.w != 0);
+    }
+
+    ResolvedSelection ResolveActiveSelection();
+
     RADIENT_STATUS CreateIBLResources(PBR_Renderer&   Renderer,
                                       IDeviceContext* pContext);
 
@@ -106,6 +158,10 @@ private:
     void CopySkybox(const RadientSkyboxDesc& Skybox);
 
 private:
+    // Preserve creator identity without retaining the renderer or depending on
+    // its address, which may be reused while this view is still alive.
+    const UniqueIdentifier m_RendererID;
+
     std::string m_Name;
 
     RadientViewDesc m_Desc;
@@ -119,6 +175,9 @@ private:
 
     RefCntWeakPtr<IRadientTextureAsset> m_WeakPreparedEnvironmentMap;
     Bool                                m_PreparedEnvironmentMapRow0IsNegativeY = False;
+
+    std::vector<RadientEntityID>    m_SelectedEntities;
+    std::unique_ptr<SelectionCache> m_pSelectionCache;
 };
 
 } // namespace Diligent

@@ -72,6 +72,8 @@ std::string ValidateMeshVertexData(const RadientMeshVertexData& VertexData,
 {
     if (VertexData.VertexCount == 0)
         return "VertexCount must not be zero.";
+    if (VertexData.pPositionBounds != nullptr && !RadientMath::IsValidBounds(*VertexData.pPositionBounds))
+        return "pPositionBounds must have finite, ordered endpoints.";
     const RadientVertexLayoutDesc& Layout = VertexData.VertexLayout;
     if (!ResolveVertexLayout(Layout, Resolved))
         return "VertexLayout is invalid.";
@@ -107,10 +109,8 @@ std::string ValidateMeshVertexData(const RadientMeshVertexData& VertexData,
             return "JOINTS_0 and WEIGHTS_0 require four components.";
         if (Joints->Normalized ||
             (Joints->ComponentType != RADIENT_VERTEX_COMPONENT_TYPE_UINT8 &&
-             Joints->ComponentType != RADIENT_VERTEX_COMPONENT_TYPE_UINT16 &&
-             Joints->ComponentType != RADIENT_VERTEX_COMPONENT_TYPE_UINT32 &&
-             Joints->ComponentType != RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32))
-            return "JOINTS_0 requires non-normalized unsigned integer or FLOAT32 components.";
+             Joints->ComponentType != RADIENT_VERTEX_COMPONENT_TYPE_UINT16))
+            return "JOINTS_0 requires non-normalized UINT8 or UINT16 components.";
     }
     return {};
 }
@@ -236,6 +236,11 @@ bool ValidateMeshCreateInfo(const RadientMeshCreateInfo& MeshCI)
     for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < MeshCI.PrimitiveCount; ++PrimitiveIndex)
     {
         const RadientMeshPrimitiveCreateInfo& PrimitiveCI = MeshCI.pPrimitives[PrimitiveIndex];
+        if (PrimitiveCI.pLocalBounds != nullptr && !RadientMath::IsValidBounds(*PrimitiveCI.pLocalBounds))
+        {
+            return LogValidationError("RadientMeshCreateInfo",
+                                      "pPrimitives[", PrimitiveIndex, "].pLocalBounds must have finite, ordered endpoints.");
+        }
         if (PrimitiveCI.ElementCount == 0)
         {
             return LogValidationError("RadientMeshCreateInfo",

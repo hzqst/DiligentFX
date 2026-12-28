@@ -29,6 +29,7 @@
 #include "RadientRenderer.h"
 #include "ObjectBase.hpp"
 #include "RefCntAutoPtr.hpp"
+#include "UniqueIdentifier.hpp"
 
 #include <memory>
 #include <string>
@@ -37,42 +38,10 @@ namespace Diligent
 {
 
 class RadientRenderPipeline;
+class RadientTextureRenderer;
+class RadientPreviewMaterialGenerator;
 class RadientAssetManagerImpl;
 struct IThreadPool;
-
-class RadientRenderTargetImpl final : public ObjectBase<IRadientRenderTarget>
-{
-public:
-    using TBase = ObjectBase<IRadientRenderTarget>;
-
-    RadientRenderTargetImpl(IReferenceCounters* pRefCounters, const RadientRenderTargetDesc& Desc);
-    ~RadientRenderTargetImpl();
-
-    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientRenderTarget, TBase)
-
-    static RefCntAutoPtr<IRadientRenderTarget> Create(const RadientRenderTargetDesc& Desc);
-
-    virtual const RadientRenderTargetDesc& DILIGENT_CALL_TYPE GetDesc() const override final;
-
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE Resize(Uint32 Width,
-                                                     Uint32 Height) override final;
-
-    virtual ITextureView* DILIGENT_CALL_TYPE GetColorRTV() override final;
-
-    virtual ITextureView* DILIGENT_CALL_TYPE GetDepthDSV() override final;
-
-    virtual ISwapChain* DILIGENT_CALL_TYPE GetSwapChain() override final;
-
-private:
-    std::string m_Name;
-
-    RadientRenderTargetDesc m_Desc;
-
-    RefCntAutoPtr<ISwapChain>   m_pSwapChain;
-    RefCntAutoPtr<ITextureView> m_pColorRTV;
-    RefCntAutoPtr<ITextureView> m_pDepthDSV;
-};
-
 
 class RadientRendererImpl final : public ObjectBase<IRadientRenderer>
 {
@@ -97,9 +66,6 @@ public:
 
     virtual const RadientRendererDesc& DILIGENT_CALL_TYPE GetDesc() const override final;
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateRenderTarget(const RadientRenderTargetDesc& Desc,
-                                                                 IRadientRenderTarget**         ppTarget) override final;
-
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateView(const RadientViewDesc& Desc,
                                                          IRadientView**         ppView) override final;
 
@@ -109,7 +75,16 @@ public:
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE EndFrame() override final;
 
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE RenderTexture(const RadientRenderTextureAttribs& Attribs) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE ReadPixels(const RadientReadPixelsAttribs& Attribs) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreatePreviewMaterial(const RadientPreviewMaterialCreateInfo& CreateInfo,
+                                                                    IRadientMaterialAsset**                 ppMaterial) override final;
+
 private:
+    UniqueIdHelper<RadientRendererImpl> m_UniqueID;
+
     std::string m_Name;
 
     RadientRendererDesc m_Desc;
@@ -118,8 +93,11 @@ private:
     RadientFrameID      m_CurrentFrameID = InvalidRadientFrameID;
     RadientFrameID      m_NextFrameID    = 1;
 
-    RefCntAutoPtr<IRadientBackend>         m_pBackend;
-    std::unique_ptr<RadientRenderPipeline> m_RenderPipeline;
+    RefCntAutoPtr<IRadientBackend>                   m_pBackend;
+    std::unique_ptr<RadientRenderPipeline>           m_RenderPipeline;
+    RefCntAutoPtr<RadientAssetManagerImpl>           m_pAssetManager;
+    std::unique_ptr<RadientPreviewMaterialGenerator> m_PreviewMaterialGenerator;
+    std::unique_ptr<RadientTextureRenderer>          m_TextureRenderer;
 };
 
 } // namespace Diligent

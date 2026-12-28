@@ -94,14 +94,15 @@ void RadientMaterials_C_TestMaterialMacros(IRadientMaterialAsset*         pMater
     RadientMaterialParameterHandle   Handle      = {0};
     IRadientMaterialDefinitionAsset* pDefinition = IRadientMaterialAsset_GetDefinition(pMaterial);
     Uint64                           Version     = IRadientMaterialAsset_GetVersion(pMaterial);
-    float                            Value       = 0;
-    RADIENT_STATUS                   Status      = RADIENT_STATUS_OK;
+    (void)IRadientMaterialAsset_IsReadOnly(pMaterial);
+    float          Value  = 0;
+    RADIENT_STATUS Status = RADIENT_STATUS_OK;
 
-    Status = IRadientMaterialAsset_GetParameter(pMaterial, Handle, &Value, (Uint32)sizeof(Value));
-    Status = IRadientMaterialAsset_GetTexture(pMaterial, Handle, 0, &pTexture);
+    Status = IRadientMaterialAsset_GetParameter(pMaterial, &Handle, &Value, (Uint32)sizeof(Value));
+    Status = IRadientMaterialAsset_GetTexture(pMaterial, &Handle, 0, &pTexture);
     Status = IRadientMaterialAsset_CreateWriter(pMaterial, &pWriter);
-    Status = IRadientMaterialWriter_SetParameter(pWriter, Handle, &Value, (Uint32)sizeof(Value));
-    Status = IRadientMaterialWriter_SetTexture(pWriter, Handle, 0, pTexture);
+    Status = IRadientMaterialWriter_SetParameter(pWriter, &Handle, &Value, (Uint32)sizeof(Value));
+    Status = IRadientMaterialWriter_SetTexture(pWriter, &Handle, 0, pTexture);
     Status = IRadientMaterialWriter_Commit(pWriter);
     {
         RADIENT_MATERIAL_SURFACE_MODE SurfaceMode = IRadientSurfaceMaterialAsset_GetSurfaceMode(pSurfaceMaterial);
@@ -123,6 +124,10 @@ void RadientMaterials_C_TestAssetManagerMacros(IRadientAssetManager* pAssetManag
     IRadientMaterialDefinitionAsset*            pStandardDefinition = 0;
     RADIENT_STATUS                              Status              = IRadientAssetManager_CreateStandardMaterialDefinition(pAssetManager, &StandardCI, &pStandardDefinition);
 
-    (void)pStandardDefinition;
+    RadientMaterialCreateInfo MaterialCI = {0};
+    IRadientMaterialAsset*    pMaterial  = 0;
+    MaterialCI.pDefinition               = pStandardDefinition;
+    Status                               = IRadientAssetManager_CreateMaterial(pAssetManager, &MaterialCI, &pMaterial);
+
     (void)Status;
 }

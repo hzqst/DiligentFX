@@ -1,0 +1,1031 @@
+{
+  "schema_version": 1,
+  "conventions": "diligent",
+  "headers": [
+    "tests/native/BindingTestAPI.h"
+  ],
+  "declarations": {
+    "Diligent::IObject": {
+      "binding": "external",
+      "reason": "Binding wrappers retain native interface references.",
+      "ownership": "reference_counted"
+    },
+    "Diligent::TEST_STATUS": {
+      "role": "status"
+    },
+    "Diligent::TestDesc": {
+      "fields": {
+        "Name": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::EchoOptionalDesc": {
+      "parameters": {
+        "pDesc": {
+          "nullable": true
+        }
+      },
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::EchoOptionalText": {
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::GetInvalidText": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::SumValues": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::SumBytes": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::EchoValues": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::EchoBools": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::EchoDoubles": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::EchoWideValues": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::FillValues": {
+      "parameters": {
+        "pValues": {
+          "length": "Capacity",
+          "written": "Written"
+        }
+      }
+    },
+    "Diligent::InvalidWrittenCount": {
+      "parameters": {
+        "pValues": {
+          "length": "Capacity",
+          "written": "Written"
+        }
+      }
+    },
+    "Diligent::EchoSignedBytes": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::EchoFloats": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::EchoModes": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::RequiredDesc": {
+      "fields": {
+        "Name": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::GetIncompleteDesc": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::HasRequiredArrayStorage": {
+      "parameters": {
+        "pValues": {
+          "nullable": false,
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::IsNullArray": {
+      "parameters": {
+        "pValues": {
+          "nullable": true,
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::EchoOptionalValues": {
+      "parameters": {
+        "pValues": {
+          "nullable": true,
+          "length": "Count"
+        }
+      },
+      "result": {
+        "nullable": true,
+        "length": "Count"
+      }
+    },
+    "Diligent::GetNullArray": {
+      "result": {
+        "nullable": true,
+        "length": "Count",
+        "lifetime": "static"
+      }
+    },
+    "Diligent::TestFixedChild": {
+      "fields": {
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::GetConstantSnapshot": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::MARSHAL_STATUS": {
+      "role": "status"
+    },
+    "Diligent::FillCapacityValues": {
+      "parameters": {
+        "pValues": {
+          "length": "Capacity"
+        }
+      }
+    },
+    "Diligent::IMarshalObject": {
+      "include_methods": [
+        "GetSize",
+        "GetRefCount"
+      ]
+    },
+    "Diligent::GetObjectSize": {
+      "parameters": {
+        "pObject": {
+          "nullable": true
+        }
+      }
+    },
+    "Diligent::BorrowObject": {
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::BorrowObjectOutput": {
+      "parameters": {
+        "ppObject": {
+          "lifetime": "object",
+          "ownership": "borrowed"
+        }
+      }
+    },
+    "Diligent::MarshalInterfaceDesc": {
+      "fields": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        },
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::SumInterfaceArray": {
+      "parameters": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        }
+      }
+    },
+    "Diligent::EchoInterfaceArray": {
+      "parameters": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        }
+      },
+      "result": {
+        "length": "Count",
+        "element_nullable": true
+      }
+    },
+    "Diligent::GetRequiredInterfaceArray": {
+      "parameters": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        }
+      },
+      "result": {
+        "length": "Count",
+        "element_nullable": false
+      }
+    },
+    "Diligent::InterfaceArrayHasStorage": {
+      "parameters": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        }
+      }
+    },
+    "Diligent::MarshalRequiredInterfaceDesc": {
+      "fields": {
+        "pObject": {
+          "nullable": false
+        },
+        "ppObjects": {
+          "length": "Count",
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::MarshalInterfaceGroup": {
+      "fields": {
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::CopyInterfaceArray": {
+      "parameters": {
+        "ppObjects": {
+          "length": "Count",
+          "element_nullable": true
+        },
+        "ppOutput": {
+          "length": "Capacity",
+          "written": "Written",
+          "ownership": "borrowed",
+          "lifetime": "call",
+          "element_nullable": true
+        }
+      }
+    },
+    "Diligent::MarshalArrayItem": {
+      "fields": {
+        "pValues": {
+          "length": "ValueCount"
+        },
+        "Name": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::MarshalArrayDesc": {
+      "fields": {
+        "pItems": {
+          "length": "ItemCount"
+        },
+        "pSamples": {
+          "length": "SampleCount"
+        }
+      }
+    },
+    "Diligent::ReadArrayItem": {
+      "parameters": {
+        "pItems": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::GetArrayItemName": {
+      "parameters": {
+        "pItems": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::ReadArrayGroup": {
+      "parameters": {
+        "pGroups": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::MarshalOutputArrayItem": {
+      "fields": {
+        "pSamples": {
+          "length": "SampleCount"
+        }
+      }
+    },
+    "Diligent::MarshalOutputArrayGroup": {
+      "fields": {
+        "pItems": {
+          "lifetime": "object",
+          "length": "ItemCount"
+        }
+      }
+    },
+    "Diligent::MarshalOutputArrayDesc": {
+      "fields": {
+        "pInt8": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pUint8": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pInt16": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pUint16": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pInt32": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pUint32": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pInt64": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pUint64": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pFloat32": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pFloat64": {
+          "lifetime": "object",
+          "length": "WideCount",
+          "nullable": false
+        },
+        "pBool": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pMARSHAL_MODE": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pChar": {
+          "lifetime": "object",
+          "length": "Count",
+          "nullable": false
+        },
+        "pGroups": {
+          "lifetime": "object",
+          "length": "GroupCount",
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::MarshalArrayRoundTrip": {
+      "fields": {
+        "pItems": {
+          "length": "ItemCount"
+        },
+        "pValues": {
+          "length": "ValueCount"
+        },
+        "Name": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::GetInvalidOutputArray": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::GetStaticOutputArray": {
+      "result": {
+        "nullable": true,
+        "lifetime": "static",
+        "length": "Count"
+      }
+    },
+    "Diligent::MarshalOutputRecord": {
+      "fields": {
+        "Label": {
+          "lifetime": "static",
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::FillRecords": {
+      "parameters": {
+        "pRecords": {
+          "length": "Capacity"
+        }
+      }
+    },
+    "Diligent::IMarshalArraySnapshots": {
+      "methods": {
+        "GetDesc": {
+          "result": {
+            "lifetime": "object"
+          }
+        },
+        "GetValues": {
+          "result": {
+            "lifetime": "object",
+            "length": "Count"
+          }
+        },
+        "GetItems": {
+          "result": {
+            "lifetime": "object",
+            "length": "Count"
+          }
+        },
+        "GetAllValues": {
+          "result": {
+            "lifetime": "object",
+            "length_method": "GetValueCount"
+          }
+        },
+        "GetAllItems": {
+          "result": {
+            "lifetime": "object",
+            "length_method": "GetItemCount"
+          }
+        }
+      }
+    },
+    "Diligent::MarshalInterfaceArrayDesc": {
+      "fields": {
+        "pItems": {
+          "length": "Count"
+        },
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::SumInterfaceDescriptors": {
+      "parameters": {
+        "pItems": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::FillInterfaceDescriptors": {
+      "parameters": {
+        "pItems": {
+          "length": "Capacity",
+          "written": "Written"
+        }
+      }
+    },
+    "Diligent::ReadStructPointer": {
+      "parameters": {
+        "pData": {
+          "nullable": true
+        }
+      }
+    },
+    "Diligent::EchoStructPointer": {
+      "parameters": {
+        "pData": {
+          "nullable": true
+        }
+      },
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::MarshalRequiredPointerDesc": {
+      "fields": {
+        "pData": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::MarshalNestedPointerDesc": {
+      "fields": {
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::EchoNestedPointerArray": {
+      "parameters": {
+        "pItems": {
+          "length": "Count"
+        }
+      },
+      "result": {
+        "length": "Count"
+      }
+    },
+    "Diligent::IMarshalComputedOutputs": {
+      "methods": {
+        "GetDesc": {
+          "result": {
+            "lifetime": "object"
+          }
+        },
+        "FillMatrices": {
+          "parameters": {
+            "pMatrices": {
+              "length_from": {
+                "parameter": "pSource",
+                "method": "GetDesc",
+                "field": "Count"
+              }
+            }
+          }
+        }
+      }
+    },
+    "Diligent::FillComputedValues": {
+      "parameters": {
+        "pValues": {
+          "length_from": {
+            "parameter": "Source",
+            "method": "GetValueCount"
+          }
+        }
+      }
+    },
+    "Diligent::MarshalBufferDesc": {
+      "fields": {
+        "pBytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::ChecksumBytes": {
+      "parameters": {
+        "pBytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::CheckBytes": {
+      "parameters": {
+        "pBytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::IMarshalBytes": {
+      "methods": {
+        "GetData": {
+          "result": {
+            "length_method": "Size",
+            "lifetime": "object",
+            "nullable": true
+          }
+        },
+        "MapRead": {
+          "binding": "manual",
+          "reason": "The scoped byte adapter retains access and the owning interface.",
+          "parameters": {
+            "ppData": {
+              "lifetime": "read_scope"
+            }
+          }
+        },
+        "MapWrite": {
+          "binding": "manual",
+          "reason": "The scoped byte adapter retains access and the owning interface.",
+          "parameters": {
+            "ppData": {
+              "lifetime": "write_scope"
+            }
+          }
+        },
+        "UnmapWrite": {
+          "binding": "manual",
+          "reason": "Called only when the scoped byte adapter is disposed."
+        },
+        "UnmapRead": {
+          "binding": "manual",
+          "reason": "Called only when the scoped byte adapter is disposed."
+        }
+      }
+    },
+    "Diligent::MarshalBytePacket": {
+      "fields": {
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::EchoByteSpan": {
+      "parameters": {
+        "pBytes": {
+          "length": "ByteCount",
+          "nullable": true
+        }
+      },
+      "result": {
+        "length": "ByteCount",
+        "nullable": true
+      }
+    },
+    "Diligent::ByteSpanHasStorage": {
+      "parameters": {
+        "pBytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::FillByteSpan": {
+      "parameters": {
+        "pBytes": {
+          "length": "Capacity",
+          "written": "Written"
+        }
+      }
+    },
+    "Diligent::FillByteCapacity": {
+      "parameters": {
+        "pBytes": {
+          "length": "Capacity"
+        }
+      }
+    },
+    "Diligent::CopyBufferBytes": {
+      "parameters": {
+        "pBytes": {
+          "length_from": {
+            "parameter": "Source",
+            "method": "Size"
+          }
+        }
+      }
+    },
+    "Diligent::IMarshalReadRelease": {
+      "methods": {
+        "UnmapRead": {
+          "binding": "manual",
+          "reason": "Called only when the scoped byte adapter is disposed."
+        }
+      }
+    },
+    "Diligent::MarshalNestedCountDesc": {
+      "fields": {
+        "pComputed": {
+          "binding": "manual",
+          "reason": "The native adapter computes the element count."
+        },
+        "pValues": {
+          "length": "Counts.ItemCount"
+        },
+        "pPair": {
+          "length": 2
+        }
+      }
+    },
+    "Diligent::MarshalComputedBufferDesc": {
+      "fields": {
+        "pBytes": {
+          "binding": "manual",
+          "reason": "The native adapter computes the byte count."
+        }
+      }
+    },
+    "Diligent::MarshalStringDesc": {
+      "fields": {
+        "Name": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::IMarshalStrings": {
+      "methods": {
+        "SetText": {
+          "parameters": {
+            "Text": {
+              "nullable": true
+            }
+          }
+        },
+        "GetText": {
+          "result": {
+            "nullable": true,
+            "lifetime": "object"
+          }
+        },
+        "ReadText": {
+          "parameters": {
+            "Text": {
+              "lifetime": "object"
+            }
+          }
+        },
+        "ReadTextPointer": {
+          "parameters": {
+            "ppText": {
+              "lifetime": "object"
+            }
+          }
+        }
+      }
+    },
+    "Diligent::CreateMarshalStrings": {
+      "parameters": {
+        "Text": {
+          "nullable": true
+        }
+      }
+    },
+    "Diligent::GetStringDescLabel": {
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::EchoNullableString": {
+      "parameters": {
+        "Text": {
+          "nullable": true
+        }
+      },
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::GetStaticString": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::GetInvalidUTF8": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::CheckCharacterBytes": {
+      "parameters": {
+        "Bytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::MarshalNestedData": {
+      "fields": {
+        "pBytes": {
+          "length": "ByteCount"
+        }
+      }
+    },
+    "Diligent::GetNestedName": {
+      "result": {
+        "nullable": true
+      }
+    },
+    "Diligent::MarshalSnapshotDesc": {
+      "fields": {
+        "Name": {
+          "lifetime": "object",
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::MarshalSnapshotChild": {
+      "fields": {
+        "Label": {
+          "lifetime": "object"
+        }
+      }
+    },
+    "Diligent::IMarshalSnapshots": {
+      "methods": {
+        "GetDesc": {
+          "result": {
+            "lifetime": "object"
+          }
+        },
+        "Update": {
+          "parameters": {
+            "Name": {
+              "nullable": true
+            },
+            "Label": {
+              "nullable": true
+            }
+          }
+        }
+      }
+    },
+    "Diligent::GetStaticDescriptor": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::CheckArrayInt8": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayUint8": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayInt16": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayUint16": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayInt32": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayUint32": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayInt64": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayUint64": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayFloat32": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayFloat64": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayBool": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::CheckArrayMode": {
+      "parameters": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::MarshalFixedChild": {
+      "fields": {
+        "pExtra": {
+          "length": "ExtraCount"
+        },
+        "Label": {
+          "nullable": false
+        }
+      }
+    },
+    "Diligent::GetFixedArrays": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::GetFixedReadOnlyArrays": {
+      "result": {
+        "lifetime": "static"
+      }
+    },
+    "Diligent::FillIds": {
+      "parameters": {
+        "pIds": {
+          "length": "Capacity",
+          "written": "Written"
+        }
+      }
+    },
+    "Diligent::FillMultiple": {
+      "parameters": {
+        "ppLabel": {
+          "lifetime": "static"
+        }
+      }
+    },
+    "Diligent::MakeFailingOutputs": {
+      "parameters": {
+        "ppInvalid": {
+          "lifetime": "static"
+        }
+      }
+    },
+    "Diligent::MarshalDerivedDesc": {
+      "fields": {
+        "pValues": {
+          "length": "Count"
+        }
+      }
+    },
+    "Diligent::DefaultArrayCount": {
+      "result": {
+        "lifetime": "static",
+        "length": "Count"
+      }
+    }
+  }
+}

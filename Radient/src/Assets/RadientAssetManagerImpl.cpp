@@ -31,6 +31,7 @@
 #include "Assets/RadientAssetStatus.hpp"
 #include "Assets/RadientAssetValidation.hpp"
 #include "Assets/RadientCacheKeyBuilder.hpp"
+#include "Assets/RadientMaterialAssetFactory.hpp"
 #include "Import/RadientGLTFSceneAssetImporter.hpp"
 #include "Import/RadientOBJSceneAssetImporter.hpp"
 #include "Errors.hpp"
@@ -38,16 +39,9 @@
 #include "GPUUploadManager.h"
 #include "ThreadPool.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4127) // conditional expression is constant
-#    pragma warning(disable : 4702) // unreachable code
-#endif
-#include "absl/container/inlined_vector.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilInlinedVector.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -84,6 +78,26 @@ struct ImportedSceneStorage
     {
         Scene = std::move(ImportedScene);
 
+        // Nodes and materials reference these assets directly. Remove empty
+        // importer slots once without remapping indices or copying the lists.
+        const auto Compact = [](auto& Assets) {
+            Assets.erase(std::remove(Assets.begin(), Assets.end(), nullptr), Assets.end());
+            return static_cast<Uint32>(Assets.size());
+        };
+        AssetDesc.MeshCount    = Compact(Scene.Meshes);
+        AssetDesc.TextureCount = Compact(Scene.Textures);
+
+        // Animation targets index Scene.Materials. Keep those slots intact
+        // and borrow the non-null entries for paging and dependency queries.
+        Materials.clear();
+        Materials.reserve(Scene.Materials.size());
+        for (IRadientMaterialAsset* pMaterial : Scene.Materials)
+        {
+            if (pMaterial != nullptr)
+                Materials.push_back(pMaterial);
+        }
+        AssetDesc.MaterialCount = static_cast<Uint32>(Materials.size());
+
         AnimationClips.clear();
         AnimationClips.reserve(Scene.Animations.size());
         for (const RadientImport::ImportedAnimation& Animation : Scene.Animations)
@@ -91,7 +105,6 @@ struct ImportedSceneStorage
             if (Animation.pClip != nullptr)
                 AnimationClips.push_back(Animation.pClip);
         }
-        AssetDesc.ppAnimationClips   = AnimationClips.empty() ? nullptr : AnimationClips.data();
         AssetDesc.AnimationClipCount = static_cast<Uint32>(AnimationClips.size());
 
         GPUResourceStatus.store(InitialGPUStatus, std::memory_order_relaxed);
@@ -150,17 +163,11 @@ struct ImportedSceneStorage
         // Materials own their render texture dependencies and substitute
         // defaults for failed sources. Raw document texture slots therefore do
         // not independently determine whether the imported scene succeeded.
-        for (IRadientMaterialAsset* pMaterial : Scene.Materials)
-        {
-            if (pMaterial != nullptr)
-                Status = CombineDependencyStatus(Status, RadientMaterialAssetManager::GetLoadStatus(pMaterial));
-        }
+        for (IRadientMaterialAsset* pMaterial : Materials)
+            Status = CombineDependencyStatus(Status, RadientMaterialAssetManager::GetLoadStatus(pMaterial));
 
         for (IRadientMeshAsset* pMesh : Scene.Meshes)
-        {
-            if (pMesh != nullptr)
-                Status = CombineDependencyStatus(Status, RadientMeshAssetManager::GetLoadStatus(pMesh));
-        }
+            Status = CombineDependencyStatus(Status, RadientMeshAssetManager::GetLoadStatus(pMesh));
 
         return Status;
     }
@@ -172,22 +179,17 @@ struct ImportedSceneStorage
         // Materials own their render texture dependencies and substitute
         // defaults for failed sources. Raw document texture slots therefore do
         // not independently determine whether the imported scene succeeded.
-        for (IRadientMaterialAsset* pMaterial : Scene.Materials)
-        {
-            if (pMaterial != nullptr)
-                Status = CombineDependencyStatus(Status, RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial));
-        }
+        for (IRadientMaterialAsset* pMaterial : Materials)
+            Status = CombineDependencyStatus(Status, RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial));
 
         for (IRadientMeshAsset* pMesh : Scene.Meshes)
-        {
-            if (pMesh != nullptr)
-                Status = CombineDependencyStatus(Status, RadientMeshAssetManager::GetGPUResourceStatus(pMesh));
-        }
+            Status = CombineDependencyStatus(Status, RadientMeshAssetManager::GetGPUResourceStatus(pMesh));
 
         return Status;
     }
 
     RadientImport::ImportedDocument          Scene;
+    std::vector<IRadientMaterialAsset*>      Materials;
     std::vector<IRadientAnimationClipAsset*> AnimationClips;
     RadientSceneAssetDesc                    AssetDesc;
     std::atomic_bool                         SceneDataReady{false};
@@ -385,6 +387,63 @@ public:
 
         return pPayload->GetStorage().AssetDesc;
     }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetAnimationClips(Uint32                       StartClip,
+                                                                Uint32                       ClipCount,
+                                                                IRadientAnimationClipAsset** ppClips,
+                                                                Uint32&                      NumClipsWritten) const override final
+    {
+        return GetAssetRange(StartClip, ClipCount, ppClips, NumClipsWritten,
+                             [](const ImportedSceneStorage& Storage) -> const auto& { return Storage.AnimationClips; });
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetMeshes(Uint32              StartMesh,
+                                                        Uint32              MeshCount,
+                                                        IRadientMeshAsset** ppMeshes,
+                                                        Uint32&             NumMeshesWritten) const override final
+    {
+        return GetAssetRange(StartMesh, MeshCount, ppMeshes, NumMeshesWritten,
+                             [](const ImportedSceneStorage& Storage) -> const auto& { return Storage.Scene.Meshes; });
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetMaterials(Uint32                  StartMaterial,
+                                                           Uint32                  MaterialCount,
+                                                           IRadientMaterialAsset** ppMaterials,
+                                                           Uint32&                 NumMaterialsWritten) const override final
+    {
+        return GetAssetRange(StartMaterial, MaterialCount, ppMaterials, NumMaterialsWritten,
+                             [](const ImportedSceneStorage& Storage) -> const auto& { return Storage.Materials; });
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTextures(Uint32                 StartTexture,
+                                                          Uint32                 TextureCount,
+                                                          IRadientTextureAsset** ppTextures,
+                                                          Uint32&                NumTexturesWritten) const override final
+    {
+        return GetAssetRange(StartTexture, TextureCount, ppTextures, NumTexturesWritten,
+                             [](const ImportedSceneStorage& Storage) -> const auto& { return Storage.Scene.Textures; });
+    }
+
+private:
+    template <typename AssetType, typename GetListType>
+    RADIENT_STATUS GetAssetRange(Uint32 Start, Uint32 Count, AssetType** ppAssets, Uint32& NumWritten, GetListType GetList) const
+    {
+        NumWritten = 0;
+        if (ppAssets == nullptr && Count != 0)
+            return RADIENT_STATUS_INVALID_ARGUMENT;
+
+        const RADIENT_STATUS Status = GetLoadStatus();
+        if (Status != RADIENT_STATUS_OK)
+            return Status;
+
+        const auto& Assets = GetList(GetStorage());
+        if (Count == 0 || Start >= Assets.size())
+            return RADIENT_STATUS_OK;
+
+        NumWritten = std::min(Count, static_cast<Uint32>(Assets.size() - Start));
+        std::copy_n(Assets.data() + Start, NumWritten, ppAssets);
+        return RADIENT_STATUS_OK;
+    }
 };
 
 } // namespace
@@ -533,7 +592,10 @@ RadientAssetManagerImpl::RadientAssetManagerImpl(IReferenceCounters* pRefCounter
             DefinitionCI, pDefinition.GetAddressOfEmpty());
 
         if (DefaultMaterialStatus == RADIENT_STATUS_OK)
-            DefaultMaterialStatus = m_pMaterialManager->CreateMaterial(pDefinition, m_pDefaultMaterial.GetAddressOfEmpty());
+        {
+            DefaultMaterialStatus = m_pMaterialManager->CreateMaterial(
+                {pDefinition, "Default Material"}, m_pDefaultMaterial.GetAddressOfEmpty(), nullptr, nullptr, /*ReadOnly=*/true);
+        }
     }
     if (RADIENT_FAILED(DefaultMaterialStatus) || m_pDefaultMaterial == nullptr)
         LOG_ERROR_AND_THROW("Failed to create the default Radient material");
@@ -570,9 +632,6 @@ RADIENT_STATUS RadientAssetManagerImpl::RegisterSceneAssetImporter(IRadientScene
         if (m_Stopped.load(std::memory_order_acquire))
             return RADIENT_STATUS_INVALID_OPERATION;
 
-        // Reserve before publishing the index so allocation failure cannot leave
-        // a map entry without a corresponding importer in the vector.
-        m_SceneImporters.reserve(m_SceneImporters.size() + 1);
         const auto InsertResult = m_SceneImporterIndices.emplace(Identifier, m_SceneImporters.size());
         if (!InsertResult.second)
             return RADIENT_STATUS_INVALID_ARGUMENT;
@@ -699,18 +758,26 @@ RADIENT_STATUS RadientAssetManagerImpl::CreateStandardMaterialDefinition(const R
     return m_pMaterialManager->CreateStandardMaterialDefinition(DefinitionCI, ppDefinition);
 }
 
-RADIENT_STATUS RadientAssetManagerImpl::CreateMaterial(IRadientMaterialDefinitionAsset* pDefinition,
+RADIENT_STATUS RadientAssetManagerImpl::CreateMaterial(const RadientMaterialCreateInfo& MaterialCI,
                                                        IRadientMaterialAsset**          ppMaterial)
 {
-    if (ppMaterial == nullptr)
-        return RADIENT_STATUS_INVALID_ARGUMENT;
-    DEV_CHECK_ERR(*ppMaterial == nullptr, "Output material pointer must be null. Overwriting a non-null output pointer may result in memory leaks.");
-    *ppMaterial = nullptr;
+    return CreateMaterial(MaterialCI, ppMaterial, nullptr);
+}
 
+RADIENT_STATUS RadientAssetManagerImpl::CreateMaterial(
+    const RadientMaterialCreateInfo& MaterialCI,
+    IRadientMaterialAsset**          ppMaterial,
+    IRadientAssetDependency*         pDependency,
+    IRadientMaterialWriter**         ppInitialWriter,
+    bool                             ReadOnly)
+{
     if (m_Stopped.load(std::memory_order_acquire))
-        return RADIENT_STATUS_INVALID_OPERATION;
+    {
+        RadientMaterialDetail::ResetMaterialOutputs(ppMaterial, ppInitialWriter);
+        return ppMaterial != nullptr ? RADIENT_STATUS_INVALID_OPERATION : RADIENT_STATUS_INVALID_ARGUMENT;
+    }
 
-    return m_pMaterialManager->CreateMaterial(pDefinition, ppMaterial);
+    return m_pMaterialManager->CreateMaterial(MaterialCI, ppMaterial, pDependency, ppInitialWriter, ReadOnly);
 }
 
 RADIENT_STATUS RadientAssetManagerImpl::LoadTexture(const RadientTextureLoadInfo& LoadInfo,
@@ -907,29 +974,22 @@ ITextureView* RadientAssetManagerImpl::GetTextureSRV(IRadientTextureAsset*  pTex
     return RadientTextureAssetManager::GetTextureSRV(pTextureAsset, ViewType);
 }
 
-RADIENT_STATUS RadientAssetManagerImpl::UpdateGPUResources(IRenderDevice*  pDevice,
-                                                           IDeviceContext* pContext)
+RADIENT_STATUS RadientAssetManagerImpl::UpdateGPUResources(IDeviceContext* pContext)
 {
-    if (pDevice == nullptr)
+    if (m_Stopped.load(std::memory_order_acquire))
+        return RADIENT_STATUS_INVALID_OPERATION;
+
+    if (m_pDevice == nullptr)
         return RADIENT_STATUS_OK;
 
     if (pContext == nullptr)
-        return RADIENT_STATUS_OUT_OF_DATE;
-
-    if (m_pDevice == nullptr)
-        return RADIENT_STATUS_INVALID_OPERATION;
-
-    if (m_pDevice != pDevice)
-    {
-        UNEXPECTED("Radient asset manager device changed. This should never happen.");
-        return RADIENT_STATUS_INVALID_OPERATION;
-    }
+        return RADIENT_STATUS_INVALID_ARGUMENT;
 
     if (m_pUploadManager != nullptr)
         m_pUploadManager->RenderThreadUpdate(pContext);
 
     if (m_pResourceManager != nullptr)
-        m_pResourceManager->UpdateAllResources(pDevice, pContext);
+        m_pResourceManager->UpdateAllResources(m_pDevice, pContext);
 
     return RADIENT_STATUS_OK;
 }

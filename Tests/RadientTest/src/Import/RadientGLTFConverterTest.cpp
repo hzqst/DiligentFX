@@ -44,6 +44,7 @@
 #include "RadientMathTestHelpers.hpp"
 #include "RadientStandardMaterialParameters.h"
 #include "RadientSkinning.h"
+#include "Render/RadientVertexAttributes.hpp"
 #include "Scene/RadientSceneImpl.hpp"
 #include "Scene/RadientSceneState.hpp"
 #include "RadientTestAssetHelpers.hpp"
@@ -183,6 +184,7 @@ GLTF::Material MakeExtendedGLTFMaterial(bool AddTextures)
     Material.Attribs.AlphaMode                = GLTF::Material::ALPHA_MODE_MASK;
     Material.Attribs.AlphaCutoff              = 0.25f;
     Material.Attribs.MetallicFactor           = 0.35f;
+    Material.Attribs.IOR                      = 1.45f;
     Material.Attribs.RoughnessFactor          = 0.45f;
     Material.Attribs.OcclusionFactor          = 0.55f;
     Material.Attribs.ClearcoatFactor          = 0.65f;
@@ -211,7 +213,6 @@ GLTF::Material MakeExtendedGLTFMaterial(bool AddTextures)
 
     Material.Transmission         = std::make_unique<GLTF::Material::TransmissionShaderAttribs>();
     Material.Transmission->Factor = 0.86f;
-    Material.Transmission->IOR    = 1.45f;
 
     Material.Volume                      = std::make_unique<GLTF::Material::VolumeShaderAttribs>();
     Material.Volume->ThicknessFactor     = 0.96f;
@@ -235,8 +236,7 @@ GLTF::Material MakeExtendedGLTFMaterial(bool AddTextures)
 
 RefCntAutoPtr<IRadientMaterialAsset> ConvertMaterial(
     const GLTF::Material&                        Material,
-    IRadientTextureAsset* const*                 ppTextures,
-    Uint32                                       TextureCount,
+    absl::Span<IRadientTextureAsset* const>      Textures,
     RadientStandardMaterialDefinitionCreateInfo& DefinitionCI)
 {
     RADIENT_STATUS Status = RadientGLTFConverter::ConvertMaterialDefinition(Material, DefinitionCI);
@@ -252,7 +252,7 @@ RefCntAutoPtr<IRadientMaterialAsset> ConvertMaterial(
         return {};
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    Status = pManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty());
+    Status = pManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty());
     EXPECT_EQ(Status, RADIENT_STATUS_OK);
     if (Status != RADIENT_STATUS_OK)
         return {};
@@ -264,7 +264,7 @@ RefCntAutoPtr<IRadientMaterialAsset> ConvertMaterial(
         return {};
 
     Status = RadientGLTFConverter::PopulateMaterial(
-        Material, ppTextures, TextureCount, *pDefinition, *pWriter);
+        Material, Textures, *pDefinition, *pWriter);
     EXPECT_EQ(Status, RADIENT_STATUS_OK);
     if (Status != RADIENT_STATUS_OK)
         return {};
@@ -304,7 +304,7 @@ const std::array<float, 6> TestTexCoords1{
 const std::array<Uint8, 12> TestJoints{
     1, 2, 3, 4,
     5, 6, 7, 8,
-    9, 10, 11, 12};
+    0, 127, 128, 255};
 
 const std::array<float, 12> TestWeights{
     1.f, 0.f, 0.f, 0.f,
@@ -553,7 +553,8 @@ public:
                                                           IRadientMeshIndexData**     ppData) override
     {
         ++IndexCallCount;
-        *ppData = nullptr;
+        SourceIndexType = Data.IndexType;
+        *ppData         = nullptr;
         if (RADIENT_FAILED(Status))
             return Status;
         const RefCntAutoPtr<ConvertedIndexData> pData{MakeNewRCObj<ConvertedIndexData>()(Data)};
@@ -578,9 +579,10 @@ public:
         return RADIENT_STATUS_UNSUPPORTED;
     }
 
-    RADIENT_STATUS Status          = RADIENT_STATUS_OK;
-    Uint32         VertexCallCount = 0;
-    Uint32         IndexCallCount  = 0;
+    RADIENT_STATUS     Status          = RADIENT_STATUS_OK;
+    Uint32             VertexCallCount = 0;
+    Uint32             IndexCallCount  = 0;
+    RADIENT_INDEX_TYPE SourceIndexType = RADIENT_INDEX_TYPE_NONE;
 };
 
 void ExpectDefaultResult(const RadientGLTFConverter::MeshVertexDataResult& Result)
@@ -588,8 +590,8 @@ void ExpectDefaultResult(const RadientGLTFConverter::MeshVertexDataResult& Resul
     EXPECT_EQ(Result.Status, RADIENT_STATUS_INVALID_DATA);
     EXPECT_EQ(Result.pVertexData, nullptr);
     EXPECT_EQ(Result.VertexCount, 0u);
-    ExpectFloat3Eq(Result.BBMin, float3{0.f, 0.f, 0.f});
-    ExpectFloat3Eq(Result.BBMax, float3{0.f, 0.f, 0.f});
+    ExpectFloat3Eq(Result.PositionBounds.Min, RadientFloat3{0.f, 0.f, 0.f});
+    ExpectFloat3Eq(Result.PositionBounds.Max, RadientFloat3{0.f, 0.f, 0.f});
 }
 
 void ExpectDefaultResult(const RadientGLTFConverter::MeshIndexDataResult& Result)
@@ -681,7 +683,8 @@ std::shared_ptr<GLTF::Document> LoadDocument(const std::string& GLTFPath)
 }
 
 std::shared_ptr<GLTF::Document> MakePrimitiveDocument(const std::vector<AttributeData>& Attributes,
-                                                      const IndexData*                  pIndices = nullptr)
+                                                      const IndexData*                  pIndices = nullptr,
+                                                      int                               Mode     = -1)
 {
     TempDirectory TempDir{"RadientGLTFConverterTest"};
 
@@ -764,6 +767,8 @@ std::shared_ptr<GLTF::Document> MakePrimitiveDocument(const std::vector<Attribut
          << PrimitiveAttributes.str() << "}";
     if (IndexAccessor >= 0)
         GLTF << R"(, "indices": )" << IndexAccessor;
+    if (Mode >= 0)
+        GLTF << R"(, "mode": )" << Mode;
     GLTF << R"(}]}]
 })";
 
@@ -788,14 +793,14 @@ GLTF::TinyGltfPrimitiveView GetFirstPrimitive(const std::shared_ptr<GLTF::Docume
 
 const GLTF::VertexAttributeDesc& GetDefaultAttribute(const char* Name)
 {
-    for (const GLTF::VertexAttributeDesc& Attribute : GLTF::DefaultVertexAttributes)
+    for (const GLTF::VertexAttributeDesc& Attribute : RadientDefaultVertexAttributes)
     {
         if (std::strcmp(Attribute.Name, Name) == 0)
             return Attribute;
     }
 
     ADD_FAILURE() << "Unexpected default attribute name: " << (Name != nullptr ? Name : "<null>");
-    return GLTF::DefaultVertexAttributes[0];
+    return RadientDefaultVertexAttributes[0];
 }
 
 std::vector<GLTF::VertexAttributeDesc> MakeDestinationLayout(const char* AttributeName)
@@ -869,8 +874,7 @@ void ExpectCreateMeshVertexDataPacksAttribute(const AttributeData& Attribute, Va
 
     RadientMeshVertexSource&                     Source        = static_cast<ConvertedVertexData*>(Result.pVertexData.RawPtr())->Source;
     const std::vector<GLTF::VertexAttributeDesc> DstAttributes = MakeDestinationLayout(Attribute.Name.c_str());
-    ASSERT_EQ(Source.SetVertexAttributes(DstAttributes.data(), static_cast<Uint32>(DstAttributes.size())),
-              RADIENT_STATUS_OK);
+    ASSERT_EQ(Source.SetVertexAttributes(DstAttributes), RADIENT_STATUS_OK);
 
     const Uint32             BufferIndex = Attribute.Name == GLTF::PositionAttributeName ? 0u : 1u;
     const std::vector<Uint8> Buffer      = PackAttributeBuffer(Source, BufferIndex);
@@ -887,14 +891,18 @@ IndexData MakeIndexData(const std::array<IndexType, Size>& Indices, int Componen
 }
 
 void ExpectCreateMeshIndexDataPacksIndices(const IndexData&              Indices,
-                                           std::initializer_list<Uint32> ExpectedIndices)
+                                           std::initializer_list<Uint32> ExpectedIndices,
+                                           int                           Mode = -1)
 {
     const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
 
     RadientGLTFConverter::MeshIndexDataResult Result;
     std::weak_ptr<GLTF::Document>             WeakDocument;
     {
-        std::shared_ptr<GLTF::Document> pDocument = MakePrimitiveDocument({MakePositionAttribute()}, &Indices);
+        AttributeData Positions   = MakePositionAttribute();
+        const Uint32  VertexCount = (std::max)(TestVertexCount, *std::max_element(ExpectedIndices.begin(), ExpectedIndices.end()) + 1u);
+        Positions.Bytes.resize(size_t{VertexCount} * 3 * sizeof(float));
+        std::shared_ptr<GLTF::Document> pDocument = MakePrimitiveDocument({Positions}, &Indices, Mode);
         WeakDocument                              = pDocument;
         GLTF::TinyGltfModelView GltfModel{pDocument->GetModel()};
         Result = RadientGLTFConverter::CreateMeshIndexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
@@ -902,8 +910,17 @@ void ExpectCreateMeshIndexDataPacksIndices(const IndexData&              Indices
 
     ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
     ASSERT_NE(Result.pIndexData, nullptr);
-    EXPECT_FALSE(WeakDocument.expired());
+    const bool Triangulated = Mode == TINYGLTF_MODE_TRIANGLE_STRIP || Mode == TINYGLTF_MODE_TRIANGLE_FAN;
+    EXPECT_EQ(WeakDocument.expired(), Triangulated);
     EXPECT_EQ(Result.IndexCount, ExpectedIndices.size());
+
+    // clang-format off
+    const RADIENT_INDEX_TYPE ExpectedType =
+        Indices.ComponentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE  ? RADIENT_INDEX_TYPE_UINT8 :
+        Indices.ComponentType == TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT ? RADIENT_INDEX_TYPE_UINT16 :
+                                                                          RADIENT_INDEX_TYPE_UINT32;
+    // clang-format on
+    EXPECT_EQ(pServices->SourceIndexType, ExpectedType);
     ExpectPackedIndices(static_cast<ConvertedIndexData*>(Result.pIndexData.RawPtr())->Source, ExpectedIndices);
     Result.pIndexData.Release();
     EXPECT_TRUE(WeakDocument.expired());
@@ -921,7 +938,7 @@ TEST(RadientGLTFConverterTest, ConvertsExtendedMaterialDefinitionAndValues)
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, Textures, 1, DefinitionCI);
+        ConvertMaterial(Material, Textures, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     EXPECT_EQ(DefinitionCI.ShadingModel, RADIENT_SURFACE_SHADING_MODEL_METALLIC_ROUGHNESS);
@@ -968,7 +985,7 @@ TEST(RadientGLTFConverterTest, DeclaresShaderRequiredTextureParameters)
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, nullptr, 0, DefinitionCI);
+        ConvertMaterial(Material, {}, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     for (size_t TextureIndex = 0; TextureIndex < StandardMaterialTextureTestInfos.size(); ++TextureIndex)
@@ -996,7 +1013,7 @@ TEST(RadientGLTFConverterTest, DeclaresShaderRequiredExtensionTextureParameters)
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, nullptr, 0, DefinitionCI);
+        ConvertMaterial(Material, {}, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     for (const StandardMaterialTextureTestInfo& TextureInfo : StandardMaterialTextureTestInfos)
@@ -1026,7 +1043,7 @@ TEST(RadientGLTFConverterTest, ConvertsTextureBindingParametersForAllSupportedSe
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, nullptr, 0, DefinitionCI);
+        ConvertMaterial(Material, {}, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     for (const StandardMaterialTextureTestInfo& TextureInfo : StandardMaterialTextureTestInfos)
@@ -1070,7 +1087,7 @@ TEST(RadientGLTFConverterTest, ConvertsUnlitMaterialDefinitionAndValues)
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, Textures, 1, DefinitionCI);
+        ConvertMaterial(Material, Textures, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     EXPECT_EQ(DefinitionCI.ShadingModel, RADIENT_SURFACE_SHADING_MODEL_UNLIT);
@@ -1089,17 +1106,16 @@ TEST(RadientGLTFConverterTest, ConvertsUnlitMaterialDefinitionAndValues)
 
 TEST(RadientGLTFConverterTest, ConvertsSpecularGlossinessMaterialDefinitionAndValues)
 {
-    GLTF::Material Material;
-    Material.Attribs.Workflow        = GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS;
-    Material.Attribs.BaseColorFactor = float4{0.15f, 0.25f, 0.35f, 0.45f};
-    Material.Attribs.SpecularFactor  = float3{0.55f, 0.65f, 0.75f};
-    Material.Attribs.RoughnessFactor = 0.85f; // Carries glossiness for this workflow.
-    Material.Attribs.EmissiveFactor  = float3{0.12f, 0.23f, 0.34f};
-    Material.Attribs.NormalScale     = 0.46f;
-    Material.Attribs.OcclusionFactor = 0.57f;
-    Material.Attribs.AlphaMode       = GLTF::Material::ALPHA_MODE_BLEND;
-    Material.Attribs.AlphaCutoff     = 0.68f;
-    Material.DoubleSided             = true;
+    GLTF::Material Material{GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS};
+    Material.Attribs.BaseColorFactor  = float4{0.15f, 0.25f, 0.35f, 0.45f};
+    Material.Attribs.SpecularFactor   = float3{0.55f, 0.65f, 0.75f};
+    Material.Attribs.GlossinessFactor = 0.85f;
+    Material.Attribs.EmissiveFactor   = float3{0.12f, 0.23f, 0.34f};
+    Material.Attribs.NormalScale      = 0.46f;
+    Material.Attribs.OcclusionFactor  = 0.57f;
+    Material.Attribs.AlphaMode        = GLTF::Material::ALPHA_MODE_BLEND;
+    Material.Attribs.AlphaCutoff      = 0.68f;
+    Material.DoubleSided              = true;
 
     GLTF::MaterialBuilder Builder{Material};
     Builder.SetTextureId(GLTF::DefaultDiffuseTextureAttribId, 0);
@@ -1128,7 +1144,7 @@ TEST(RadientGLTFConverterTest, ConvertsSpecularGlossinessMaterialDefinitionAndVa
 
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
     RefCntAutoPtr<IRadientMaterialAsset>        pMaterial =
-        ConvertMaterial(Material, Textures, static_cast<Uint32>(std::size(Textures)), DefinitionCI);
+        ConvertMaterial(Material, Textures, DefinitionCI);
     ASSERT_NE(pMaterial, nullptr);
 
     EXPECT_EQ(DefinitionCI.ShadingModel, RADIENT_SURFACE_SHADING_MODEL_SPECULAR_GLOSSINESS);
@@ -1146,8 +1162,7 @@ TEST(RadientGLTFConverterTest, ConvertsSpecularGlossinessMaterialDefinitionAndVa
     EXPECT_FLOAT_EQ(SpecularFactor.x, Material.Attribs.SpecularFactor.x);
     EXPECT_FLOAT_EQ(SpecularFactor.y, Material.Attribs.SpecularFactor.y);
     EXPECT_FLOAT_EQ(SpecularFactor.z, Material.Attribs.SpecularFactor.z);
-    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*pMaterial, RadientStandardMaterialGlossinessFactorName),
-                    Material.Attribs.RoughnessFactor);
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*pMaterial, RadientStandardMaterialGlossinessFactorName), Material.Attribs.GlossinessFactor);
 
     const RadientFloat3 EmissiveFactor =
         GetMaterialParameter<RadientFloat3>(*pMaterial, RadientStandardMaterialEmissiveFactorName);
@@ -1250,9 +1265,8 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataReturnsDefaultResultAfterPart
     RadientGLTFConverter::MeshVertexDataResult Result =
         RadientGLTFConverter::CreateMeshVertexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
 
-    // The position accessor is valid and bounding-box computation succeeds
-    // before the mismatched normal count is detected. The failed result should
-    // still be indistinguishable from a fresh default result.
+    // A mismatched normal count must leave the result empty even though the
+    // position accessor passed validation.
     ExpectDefaultResult(Result);
 }
 
@@ -1269,8 +1283,93 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataComputesBoundingBox)
 
     ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
     ASSERT_NE(Result.pVertexData, nullptr);
-    ExpectFloat3Eq(Result.BBMin, float3{-1.f, -2.f, -3.f});
-    ExpectFloat3Eq(Result.BBMax, float3{4.f, 5.f, 6.f});
+    ExpectFloat3Eq(Result.PositionBounds.Min, RadientFloat3{-1.f, -2.f, -3.f});
+    ExpectFloat3Eq(Result.PositionBounds.Max, RadientFloat3{4.f, 5.f, 6.f});
+}
+
+// Sparse extrema describe the replacement (x = 2). Bounds must match the
+// packed vertex even when conversion keeps the base position (x = 100).
+TEST(RadientGLTFConverterTest, SparsePositionBoundsMatchPackedVertices)
+{
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    std::array<float, 9>                             Positions = TestPositions;
+    Positions[3]                                               = 100.f;
+    AttributeData Attribute                                    = MakePositionAttribute();
+    Attribute.Bytes                                            = MakeBytes(Positions);
+
+    const std::shared_ptr<GLTF::Document> pDocument = MakePrimitiveDocument({Attribute});
+    tinygltf::Model&                      Model     = const_cast<tinygltf::Model&>(pDocument->GetModel());
+    Model.bufferViews.resize(3);
+    Model.bufferViews[1].buffer     = 0;
+    Model.bufferViews[1].byteOffset = AppendBytes(Model.buffers[0].data, std::array<float, 3>{2, -2, 6});
+    Model.bufferViews[1].byteLength = sizeof(float3);
+    Model.bufferViews[2].buffer     = 0;
+    Model.bufferViews[2].byteOffset = AppendBytes(Model.buffers[0].data, std::array<Uint8, 1>{1});
+    Model.bufferViews[2].byteLength = sizeof(Uint8);
+
+    tinygltf::Accessor& Accessor          = Model.accessors[0];
+    Accessor.maxValues[0]                 = 2;
+    Accessor.sparse.isSparse              = true;
+    Accessor.sparse.count                 = 1;
+    Accessor.sparse.values.bufferView     = 1;
+    Accessor.sparse.indices.bufferView    = 2;
+    Accessor.sparse.indices.componentType = TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE;
+
+    const GLTF::TinyGltfModelView                    GltfModel{Model};
+    const RadientGLTFConverter::MeshVertexDataResult Result =
+        RadientGLTFConverter::CreateMeshVertexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
+    ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
+    ASSERT_NE(Result.pVertexData, nullptr);
+    RadientMeshVertexSource& Source = static_cast<ConvertedVertexData*>(Result.pVertexData.RawPtr())->Source;
+    ASSERT_EQ(Source.SetVertexAttributes(MakeDestinationLayout(GLTF::PositionAttributeName)), RADIENT_STATUS_OK);
+    const std::vector<Uint8> Packed = PackAttributeBuffer(Source, 0);
+    const float3             Vertex = ReadValue<float3>(Packed, sizeof(float3));
+    ExpectFloat3Eq(Result.PositionBounds.Min, RadientFloat3{-1, -2, -3});
+    ExpectFloat3Eq(Result.PositionBounds.Max, RadientFloat3{Vertex.x, 5, 6});
+}
+
+// Finite accessor extrema must not hide non-finite positions in a strided
+// stream. Bounds computation must preserve the original bytes, including NaNs.
+TEST(RadientGLTFConverterTest, ComputesBoundsFromFinitePositionsWithoutChangingVertices)
+{
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    const float                                      NaN = std::numeric_limits<float>::quiet_NaN();
+    for (bool AllInvalid : {false, true})
+    {
+        SCOPED_TRACE(AllInvalid);
+        const std::array<float, 12> Positions{
+            NaN, 1, 2, 42,
+            5, AllInvalid ? NaN : 4.f, 3, 42,
+            6, 8, AllInvalid ? NaN : 7.f, 42};
+        AttributeData Attribute                   = MakePositionAttribute();
+        Attribute.Bytes                           = MakeBytes(Positions);
+        std::shared_ptr<GLTF::Document> pDocument = MakePrimitiveDocument({Attribute});
+        tinygltf::Model&                Model     = const_cast<tinygltf::Model&>(pDocument->GetModel());
+        Model.accessors[0].count                  = 3;
+        Model.bufferViews[0].byteStride           = 4 * sizeof(float);
+        const GLTF::TinyGltfModelView                    GltfModel{Model};
+        const RadientGLTFConverter::MeshVertexDataResult Result =
+            RadientGLTFConverter::CreateMeshVertexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
+        if (AllInvalid)
+        {
+            EXPECT_EQ(Result.Status, RADIENT_STATUS_INVALID_DATA);
+            EXPECT_EQ(Result.pVertexData, nullptr);
+            continue;
+        }
+
+        ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
+        ASSERT_NE(Result.pVertexData, nullptr);
+        EXPECT_TRUE(Result.HasNonFinitePositions);
+        EXPECT_EQ(Result.PositionBounds, (RadientBounds{{5, 4, 3}, {6, 8, 7}}));
+        RadientMeshVertexSource& Source = static_cast<ConvertedVertexData*>(Result.pVertexData.RawPtr())->Source;
+        ASSERT_EQ(Source.SetVertexAttributes(MakeDestinationLayout(GLTF::PositionAttributeName)), RADIENT_STATUS_OK);
+        const std::vector<Uint8> Packed = PackAttributeBuffer(Source, 0);
+        ASSERT_EQ(Packed.size(), 3 * sizeof(float3));
+        for (size_t i = 0; i < 3; ++i)
+        {
+            EXPECT_EQ(std::memcmp(Packed.data() + i * sizeof(float3), Positions.data() + i * 4, sizeof(float3)), 0);
+        }
+    }
 }
 
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksPositionAttribute)
@@ -1282,6 +1381,7 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksPositionAttribute)
         });
 }
 
+// The three axis normals map to the center and two edges of the octahedral encoding.
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksNormalAttribute)
 {
     ExpectCreateMeshVertexDataPacksAttribute(
@@ -1292,7 +1392,8 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksNormalAttribute)
             false,
             MakeBytes(TestNormals)},
         [](const std::vector<Uint8>& Buffer) {
-            ExpectFloat3Eq(ReadValue<float3>(Buffer, 0), float3{0.f, 0.f, 1.f});
+            const std::array<Int16, 6> Expected{0, 0, 0, 32767, 32767, 0};
+            EXPECT_EQ(Buffer, MakeBytes(Expected));
         });
 }
 
@@ -1324,6 +1425,7 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksTexCoord1Attribute)
         });
 }
 
+// Widen unsigned byte joint indices without normalizing or sign-extending them.
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksJointsAttribute)
 {
     ExpectCreateMeshVertexDataPacksAttribute(
@@ -1334,10 +1436,15 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksJointsAttribute)
             false,
             MakeBytes(TestJoints)},
         [](const std::vector<Uint8>& Buffer) {
-            ExpectFloat4Eq(ReadValue<float4>(Buffer, 0), float4{1.f, 2.f, 3.f, 4.f});
+            const std::array<Uint16, 12> Expected{
+                1, 2, 3, 4,
+                5, 6, 7, 8,
+                0, 127, 128, 255};
+            EXPECT_EQ(Buffer, MakeBytes(Expected));
         });
 }
 
+// Quantize each floating-point weight independently to the nearest UNORM16 value.
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksWeightsAttribute)
 {
     ExpectCreateMeshVertexDataPacksAttribute(
@@ -1348,10 +1455,57 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksWeightsAttribute)
             false,
             MakeBytes(TestWeights)},
         [](const std::vector<Uint8>& Buffer) {
-            ExpectFloat4Eq(ReadValue<float4>(Buffer, 0), float4{1.f, 0.f, 0.f, 0.f});
+            const std::array<Uint16, 12> Expected{
+                65535, 0, 0, 0,
+                16384, 16384, 16384, 16384,
+                0, 0, 32768, 32768};
+            EXPECT_EQ(Buffer, MakeBytes(Expected));
         });
 }
 
+// UNORM8 weights expand exactly to UNORM16 by replicating each byte.
+TEST(RadientGLTFConverterTest, CreateMeshVertexDataExpandsUNorm8Weights)
+{
+    const std::array<Uint8, 12> Weights{
+        255, 0, 0, 0,
+        1, 2, 4, 248,
+        0, 0, 128, 127};
+    ExpectCreateMeshVertexDataPacksAttribute(
+        AttributeData{
+            GLTF::WeightsAttributeName,
+            TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE,
+            "VEC4",
+            true,
+            MakeBytes(Weights)},
+        [](const std::vector<Uint8>& Buffer) {
+            const std::array<Uint16, 12> Expected{
+                65535, 0, 0, 0,
+                257, 514, 1028, 63736,
+                0, 0, 32896, 32639};
+            EXPECT_EQ(Buffer, MakeBytes(Expected));
+        });
+}
+
+// Already packed UNORM16 weights must retain all bits.
+TEST(RadientGLTFConverterTest, CreateMeshVertexDataPreservesUNorm16Weights)
+{
+    const std::array<Uint16, 12> Weights{
+        65535, 0, 0, 0,
+        1, 2, 3, 65529,
+        0, 0, 32768, 32767};
+    ExpectCreateMeshVertexDataPacksAttribute(
+        AttributeData{
+            GLTF::WeightsAttributeName,
+            TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT,
+            "VEC4",
+            true,
+            MakeBytes(Weights)},
+        [&Weights](const std::vector<Uint8>& Buffer) {
+            EXPECT_EQ(Buffer, MakeBytes(Weights));
+        });
+}
+
+// Preserve all channels of a glTF UNORM8 color stream without requantization.
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksColorAttribute)
 {
     ExpectCreateMeshVertexDataPacksAttribute(
@@ -1362,11 +1516,11 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksColorAttribute)
             true,
             MakeBytes(TestColors)},
         [](const std::vector<Uint8>& Buffer) {
-            ExpectFloat4Eq(ReadValue<float4>(Buffer, 0),
-                           float4{1.f, 128.f / 255.f, 64.f / 255.f, 32.f / 255.f});
+            EXPECT_EQ(Buffer, MakeBytes(TestColors));
         });
 }
 
+// Preserve the sign of each glTF tangent when packing the renderer's vertex layout.
 TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksTangentAttribute)
 {
     ExpectCreateMeshVertexDataPacksAttribute(
@@ -1377,7 +1531,11 @@ TEST(RadientGLTFConverterTest, CreateMeshVertexDataPacksTangentAttribute)
             false,
             MakeBytes(TestTangents)},
         [](const std::vector<Uint8>& Buffer) {
-            ExpectFloat3Eq(ReadValue<float3>(Buffer, 0), float3{1.f, 0.f, 0.f});
+            const std::array<Int16, 12> Expected{
+                32767, 0, 0, 32767,
+                0, 32767, 0, -32767,
+                0, 0, 32767, 32767};
+            EXPECT_EQ(Buffer, MakeBytes(Expected));
         });
 }
 
@@ -1424,6 +1582,220 @@ TEST(RadientGLTFConverterTest, CreateMeshIndexDataPacksUint32Indices)
         {1, 0, 2});
 }
 
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataRespectsIndexedPrimitiveModes)
+{
+    const std::array<IndexData, 3> IndexSources{
+        MakeIndexData(std::array<Uint8, 6>{4, 2, 0, 5, 1, 3}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE),
+        MakeIndexData(std::array<Uint16, 6>{4, 2, 0, 5, 1, 3}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT),
+        MakeIndexData(std::array<Uint32, 6>{4, 2, 0, 5, 1, 3}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT)};
+
+    for (const IndexData& Indices : IndexSources)
+    {
+        SCOPED_TRACE(Indices.ComponentType);
+        ExpectCreateMeshIndexDataPacksIndices(Indices, {4, 2, 0, 5, 1, 3}, TINYGLTF_MODE_TRIANGLES);
+        ExpectCreateMeshIndexDataPacksIndices(
+            Indices, {4, 2, 0, 0, 2, 5, 0, 5, 1, 1, 5, 3}, TINYGLTF_MODE_TRIANGLE_STRIP);
+        ExpectCreateMeshIndexDataPacksIndices(
+            Indices, {4, 2, 0, 4, 0, 5, 4, 5, 1, 4, 1, 3}, TINYGLTF_MODE_TRIANGLE_FAN);
+    }
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataPreservesDegenerateTrianglesAndStripParity)
+{
+    const IndexData Indices = MakeIndexData(
+        std::array<Uint16, 6>{0, 0, 1, 2, 3, 4}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT);
+    ExpectCreateMeshIndexDataPacksIndices(
+        Indices, {0, 0, 1, 1, 0, 2, 1, 2, 3, 3, 2, 4}, TINYGLTF_MODE_TRIANGLE_STRIP);
+    ExpectCreateMeshIndexDataPacksIndices(
+        Indices, {0, 0, 1, 0, 1, 2, 0, 2, 3, 0, 3, 4}, TINYGLTF_MODE_TRIANGLE_FAN);
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataGeneratesNonindexedStripsAndFans)
+{
+    AttributeData Positions = MakePositionAttribute();
+    Positions.Bytes.resize(6 * 3 * sizeof(float));
+    for (int Mode : {TINYGLTF_MODE_TRIANGLE_STRIP, TINYGLTF_MODE_TRIANGLE_FAN})
+    {
+        SCOPED_TRACE(Mode);
+        const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+        RadientGLTFConverter::MeshIndexDataResult        Result;
+        std::weak_ptr<GLTF::Document>                    WeakDocument;
+        {
+            std::shared_ptr<GLTF::Document> pDocument = MakePrimitiveDocument({Positions}, nullptr, Mode);
+            WeakDocument                              = pDocument;
+            const GLTF::TinyGltfModelView GltfModel{pDocument->GetModel()};
+            Result = RadientGLTFConverter::CreateMeshIndexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
+        }
+
+        ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
+        ASSERT_NE(Result.pIndexData, nullptr);
+        EXPECT_TRUE(WeakDocument.expired());
+        EXPECT_EQ(Result.IndexCount, 12u);
+        EXPECT_EQ(pServices->SourceIndexType, RADIENT_INDEX_TYPE_UINT16);
+        const RadientMeshIndexSource& Source = static_cast<ConvertedIndexData*>(Result.pIndexData.RawPtr())->Source;
+        if (Mode == TINYGLTF_MODE_TRIANGLE_STRIP)
+            ExpectPackedIndices(Source, {0, 1, 2, 2, 1, 3, 2, 3, 4, 4, 3, 5});
+        else
+            ExpectPackedIndices(Source, {0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 5});
+    }
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataSelectsGeneratedIndexWidthAtUint16Limit)
+{
+    for (int Mode : {TINYGLTF_MODE_TRIANGLE_STRIP, TINYGLTF_MODE_TRIANGLE_FAN})
+    {
+        SCOPED_TRACE(Mode);
+        for (Uint32 VertexCount : {65536u, 65537u})
+        {
+            SCOPED_TRACE(VertexCount);
+            AttributeData Positions = MakePositionAttribute();
+            Positions.Bytes.resize(size_t{VertexCount} * 3 * sizeof(float));
+            const std::shared_ptr<GLTF::Document>            pDocument = MakePrimitiveDocument({Positions}, nullptr, Mode);
+            const GLTF::TinyGltfModelView                    GltfModel{pDocument->GetModel()};
+            const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+            const RadientGLTFConverter::MeshIndexDataResult  Result =
+                RadientGLTFConverter::CreateMeshIndexData(*pServices, GltfModel, GetFirstPrimitive(pDocument), pDocument);
+
+            ASSERT_EQ(Result.Status, RADIENT_STATUS_OK);
+            ASSERT_NE(Result.pIndexData, nullptr);
+            const RADIENT_INDEX_TYPE ExpectedType = VertexCount == 65536u ? RADIENT_INDEX_TYPE_UINT16 : RADIENT_INDEX_TYPE_UINT32;
+            EXPECT_EQ(pServices->SourceIndexType, ExpectedType);
+            EXPECT_EQ(Result.IndexCount, (VertexCount - 2) * 3);
+            const RadientMeshIndexSource& Source = static_cast<ConvertedIndexData*>(Result.pIndexData.RawPtr())->Source;
+            std::vector<Uint8>            PackedIndices(Source.GetIndexDataSize());
+            ASSERT_EQ(Source.PackIndexData({PackedIndices.data(), Source.GetIndexDataSize()}), RADIENT_STATUS_OK);
+
+            std::array<Uint32, 3> LastTriangle{VertexCount - 3, VertexCount - 2, VertexCount - 1};
+            if (Mode == TINYGLTF_MODE_TRIANGLE_FAN)
+                LastTriangle[0] = 0;
+            else if ((VertexCount & 1u) == 0)
+                std::swap(LastTriangle[0], LastTriangle[1]);
+            const size_t IndexSize = ExpectedType == RADIENT_INDEX_TYPE_UINT16 ? sizeof(Uint16) : sizeof(Uint32);
+            for (size_t Index = 0; Index < LastTriangle.size(); ++Index)
+            {
+                const size_t Offset = (Result.IndexCount - 3 + Index) * IndexSize;
+                const Uint32 Value  = ExpectedType == RADIENT_INDEX_TYPE_UINT16 ?
+                    ReadValue<Uint16>(PackedIndices, Offset) :
+                    ReadValue<Uint32>(PackedIndices, Offset);
+                EXPECT_EQ(Value, LastTriangle[Index]);
+            }
+        }
+    }
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataRejectsInsufficientPrimitiveElements)
+{
+    const IndexData                                  Indices   = MakeIndexData(std::array<Uint16, 3>{0, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT);
+    const std::shared_ptr<GLTF::Document>            pDocument = MakePrimitiveDocument({MakePositionAttribute()}, &Indices);
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    for (int Mode : {TINYGLTF_MODE_TRIANGLES, TINYGLTF_MODE_TRIANGLE_STRIP, TINYGLTF_MODE_TRIANGLE_FAN})
+    {
+        SCOPED_TRACE(Mode);
+        for (bool Indexed : {false, true})
+        {
+            if (!Indexed && Mode == TINYGLTF_MODE_TRIANGLES)
+                continue;
+            SCOPED_TRACE(Indexed);
+            for (size_t Count : {size_t{0}, size_t{1}, size_t{2}})
+            {
+                SCOPED_TRACE(Count);
+                tinygltf::Model Model                  = pDocument->GetModel();
+                Model.meshes[0].primitives[0].mode     = Mode;
+                Model.meshes[0].primitives[0].indices  = Indexed ? 1 : -1;
+                Model.accessors[Indexed ? 1 : 0].count = Count;
+                const GLTF::TinyGltfModelView GltfModel{Model};
+                ExpectDefaultResult(RadientGLTFConverter::CreateMeshIndexData(
+                    *pServices, GltfModel, GltfModel.GetMesh(0).GetPrimitive(0), pDocument));
+            }
+        }
+    }
+    EXPECT_EQ(pServices->IndexCallCount, 0u);
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataRejectsExpandedCountOverflow)
+{
+    const IndexData                                  Indices   = MakeIndexData(std::array<Uint16, 3>{0, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT);
+    const std::shared_ptr<GLTF::Document>            pDocument = MakePrimitiveDocument({MakePositionAttribute()}, &Indices);
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    for (int Mode : {TINYGLTF_MODE_TRIANGLE_STRIP, TINYGLTF_MODE_TRIANGLE_FAN})
+    {
+        SCOPED_TRACE(Mode);
+        for (bool Indexed : {false, true})
+        {
+            SCOPED_TRACE(Indexed);
+            tinygltf::Model Model                 = pDocument->GetModel();
+            Model.meshes[0].primitives[0].mode    = Mode;
+            Model.meshes[0].primitives[0].indices = Indexed ? 1 : -1;
+            // Change metadata only: rejection must not allocate the expanded stream.
+            Model.accessors[Indexed ? 1 : 0].count = size_t{(std::numeric_limits<Uint32>::max)()} / 3 + 3;
+            const GLTF::TinyGltfModelView GltfModel{Model};
+            ExpectDefaultResult(RadientGLTFConverter::CreateMeshIndexData(
+                *pServices, GltfModel, GltfModel.GetMesh(0).GetPrimitive(0), pDocument));
+        }
+    }
+    EXPECT_EQ(pServices->IndexCallCount, 0u);
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataRejectsUnsupportedPrimitiveModes)
+{
+    const IndexData                                  Indices   = MakeIndexData(std::array<Uint16, 3>{0, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT);
+    const std::shared_ptr<GLTF::Document>            pDocument = MakePrimitiveDocument({MakePositionAttribute()}, &Indices);
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    for (int Mode : {TINYGLTF_MODE_POINTS, TINYGLTF_MODE_LINE, TINYGLTF_MODE_LINE_LOOP, TINYGLTF_MODE_LINE_STRIP, 7})
+    {
+        SCOPED_TRACE(Mode);
+        tinygltf::Model Model              = pDocument->GetModel();
+        Model.meshes[0].primitives[0].mode = Mode;
+        const GLTF::TinyGltfModelView                   GltfModel{Model};
+        const RadientGLTFConverter::MeshIndexDataResult Result =
+            RadientGLTFConverter::CreateMeshIndexData(*pServices, GltfModel, GltfModel.GetMesh(0).GetPrimitive(0), pDocument);
+        EXPECT_EQ(Result.Status, Mode == 7 ? RADIENT_STATUS_INVALID_DATA : RADIENT_STATUS_UNSUPPORTED);
+        EXPECT_EQ(Result.pIndexData, nullptr);
+        EXPECT_EQ(Result.IndexCount, 0u);
+    }
+    EXPECT_EQ(pServices->IndexCallCount, 0u);
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataKeepsCompleteTriangleListPrefix)
+{
+    const std::array<IndexData, 3> IndexSources{
+        MakeIndexData(std::array<Uint8, 8>{0, 1, 2, 2, 0, 1, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_BYTE),
+        MakeIndexData(std::array<Uint16, 8>{0, 1, 2, 2, 0, 1, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT),
+        MakeIndexData(std::array<Uint32, 8>{0, 1, 2, 2, 0, 1, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_INT)};
+
+    for (const IndexData& Source : IndexSources)
+    {
+        SCOPED_TRACE(Source.ComponentType);
+        for (size_t Count : {size_t{4}, size_t{5}, size_t{7}, size_t{8}})
+        {
+            SCOPED_TRACE(Count);
+            IndexData Indices = Source;
+            Indices.Bytes.resize(Count * GetComponentSize(Indices.ComponentType));
+            if (Count < 6)
+                ExpectCreateMeshIndexDataPacksIndices(Indices, {0, 1, 2}, TINYGLTF_MODE_TRIANGLES);
+            else
+                ExpectCreateMeshIndexDataPacksIndices(Indices, {0, 1, 2, 2, 0, 1}, TINYGLTF_MODE_TRIANGLES);
+        }
+    }
+}
+
+TEST(RadientGLTFConverterTest, CreateMeshIndexDataValidatesIncompleteTriangleListTailSpan)
+{
+    const IndexData                                  Indices   = MakeIndexData(std::array<Uint16, 3>{0, 1, 2}, TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT);
+    const std::shared_ptr<GLTF::Document>            pDocument = MakePrimitiveDocument({MakePositionAttribute()}, &Indices);
+    const RefCntAutoPtr<ConverterMeshImportServices> pServices{MakeNewRCObj<ConverterMeshImportServices>()()};
+    for (size_t Count : {size_t{4}, size_t{5}})
+    {
+        SCOPED_TRACE(Count);
+        tinygltf::Model Model    = pDocument->GetModel();
+        Model.accessors[1].count = Count;
+        const GLTF::TinyGltfModelView GltfModel{Model};
+        ExpectDefaultResult(RadientGLTFConverter::CreateMeshIndexData(
+            *pServices, GltfModel, GltfModel.GetMesh(0).GetPrimitive(0), pDocument));
+    }
+    EXPECT_EQ(pServices->IndexCallCount, 0u);
+}
+
 TEST(RadientGLTFConverterTest, MeshDataConversionPreservesServiceStatusAndPendingHandles)
 {
     const std::array<Uint16, 3>           Indices{2, 0, 1};
@@ -1452,8 +1824,8 @@ TEST(RadientGLTFConverterTest, MeshDataConversionPreservesServiceStatusAndPendin
             ASSERT_NE(IndicesResult.pIndexData, nullptr);
             EXPECT_EQ(Vertices.VertexCount, TestVertexCount);
             EXPECT_EQ(IndicesResult.IndexCount, Indices.size());
-            ExpectFloat3Eq(Vertices.BBMin, float3{-1.f, -2.f, -3.f});
-            ExpectFloat3Eq(Vertices.BBMax, float3{4.f, 5.f, 6.f});
+            ExpectFloat3Eq(Vertices.PositionBounds.Min, RadientFloat3{-1.f, -2.f, -3.f});
+            ExpectFloat3Eq(Vertices.PositionBounds.Max, RadientFloat3{4.f, 5.f, 6.f});
             ExpectPackedIndices(static_cast<ConvertedIndexData*>(IndicesResult.pIndexData.RawPtr())->Source, {2, 0, 1});
         }
         else
@@ -1462,8 +1834,8 @@ TEST(RadientGLTFConverterTest, MeshDataConversionPreservesServiceStatusAndPendin
             EXPECT_EQ(IndicesResult.pIndexData, nullptr);
             EXPECT_EQ(Vertices.VertexCount, 0u);
             EXPECT_EQ(IndicesResult.IndexCount, 0u);
-            ExpectFloat3Eq(Vertices.BBMin, float3{});
-            ExpectFloat3Eq(Vertices.BBMax, float3{});
+            ExpectFloat3Eq(Vertices.PositionBounds.Min, RadientFloat3{});
+            ExpectFloat3Eq(Vertices.PositionBounds.Max, RadientFloat3{});
         }
     }
 }
@@ -2084,8 +2456,7 @@ TEST(RadientGLTFConverterTest, ImportsStandardMaterialAnimationPointerProperties
     ASSERT_NE(pAssetManager, nullptr);
     GLTF::Model Model;
     Model.Materials.emplace_back(MakeExtendedGLTFMaterial(true));
-    Model.Materials.emplace_back();
-    Model.Materials[1].Attribs.Workflow = GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS;
+    Model.Materials.emplace_back(GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS);
     GLTF::MaterialBuilder Builder{Model.Materials[1]};
     Builder.SetTextureId(GLTF::DefaultDiffuseTextureAttribId, 0);
     Builder.SetTextureId(GLTF::DefaultSpecularGlossinessTextureAttibId, 0);
@@ -2097,7 +2468,7 @@ TEST(RadientGLTFConverterTest, ImportsStandardMaterialAnimationPointerProperties
     for (const GLTF::Material& Material : Model.Materials)
     {
         RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
-        Scene.Materials.push_back(ConvertMaterial(Material, Textures, 1, DefinitionCI));
+        Scene.Materials.push_back(ConvertMaterial(Material, Textures, DefinitionCI));
         ASSERT_NE(Scene.Materials.back(), nullptr);
     }
 
@@ -2197,7 +2568,7 @@ TEST(RadientGLTFConverterTest, TextureTransformPointersAnimateIndependentCompone
         Model.Materials.push_back(GLTF::LoadMaterial(*pDocument, 0));
         RadientImport::ImportedDocument             Scene;
         RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
-        Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], nullptr, 0, DefinitionCI));
+        Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], {}, DefinitionCI));
         ASSERT_NE(Scene.Materials[0], nullptr);
         IRadientMaterialAsset& Material = *Scene.Materials[0];
         Model.Animations.resize(1);
@@ -2288,7 +2659,7 @@ TEST(RadientGLTFConverterTest, MaterialPointerPreservesNormalizedCubicValuesAndT
                                     &Model.Materials[0], "/pbrMetallicRoughness/roughnessFactor", 0);
     RadientImport::ImportedDocument             Scene;
     RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
-    Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], nullptr, 0, DefinitionCI));
+    Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], {}, DefinitionCI));
     ASSERT_NE(Scene.Materials[0], nullptr);
     ASSERT_EQ(RadientGLTFConverter::ExtractSceneGraph(Model, Scene, pAssetManager), RADIENT_STATUS_OK);
     ASSERT_EQ(Scene.Animations.size(), 1u);
@@ -2330,7 +2701,7 @@ TEST(RadientGLTFConverterTest, SharedEmissivePointerSamplerSeparatesAndReusesFix
     for (const GLTF::Material& Material : Model.Materials)
     {
         RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
-        Scene.Materials.push_back(ConvertMaterial(Material, nullptr, 0, DefinitionCI));
+        Scene.Materials.push_back(ConvertMaterial(Material, {}, DefinitionCI));
         ASSERT_NE(Scene.Materials.back(), nullptr);
     }
 
@@ -2385,6 +2756,7 @@ TEST(RadientGLTFConverterTest, SharedEmissivePointerSamplerSeparatesAndReusesFix
     EXPECT_EQ(SamplerIndices[0], SamplerIndices[3]);
 }
 
+// Exercise IOR import and animation independently of the transmission extension.
 TEST(RadientGLTFConverterTest, IORAnimationPreservesAuthoredCompatibilityMode)
 {
     struct TestCase
@@ -2398,6 +2770,7 @@ TEST(RadientGLTFConverterTest, IORAnimationPreservesAuthoredCompatibilityMode)
         {R"({"ior": 0})", 0.f, 1.5f, false},
         {R"({"ior": 0.0})", 0.f, 1.5f, false},
         {R"({"ior": 1.5})", 1.5f, 1.5f, true},
+        {R"({"ior": 1.75})", 1.75f, 1.75f, true},
         {"{}", 1.5f, 1.5f, true}, // An omitted IOR uses the default, not compatibility mode.
         {R"({"ior": 1.5})", 1.5f, 0.f, false},
         {R"({"ior": 1.5})", 1.5f, 0.5f, false},
@@ -2412,12 +2785,11 @@ TEST(RadientGLTFConverterTest, IORAnimationPreservesAuthoredCompatibilityMode)
         std::ostringstream JSON;
         JSON << R"GLTF({
             "asset": {"version": "2.0"},
-            "extensionsUsed": ["KHR_materials_transmission", "KHR_materials_ior"],
+            "extensionsUsed": ["KHR_materials_ior"],
             "scene": 0, "scenes": [{"nodes": [0]}], "nodes": [{}],
             "materials": [{
                 "pbrMetallicRoughness": {},
                 "extensions": {
-                    "KHR_materials_transmission": {"transmissionFactor": 1},
                     "KHR_materials_ior": )GLTF"
              << Case.IORExtension << R"GLTF(}
             }]
@@ -2430,8 +2802,9 @@ TEST(RadientGLTFConverterTest, IORAnimationPreservesAuthoredCompatibilityMode)
         Model.Materials.push_back(GLTF::LoadMaterial(*pDocument, 0));
         RadientImport::ImportedDocument             Scene;
         RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
-        Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], nullptr, 0, DefinitionCI));
+        Scene.Materials.push_back(ConvertMaterial(Model.Materials[0], {}, DefinitionCI));
         ASSERT_NE(Scene.Materials[0], nullptr);
+        EXPECT_EQ(DefinitionCI.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_NONE);
         IRadientMaterialAsset& Material = *Scene.Materials[0];
         EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(Material, RadientStandardMaterialIORName), Case.InitialIOR);
 
@@ -2553,8 +2926,8 @@ TEST(RadientGLTFConverterTest, InvalidMaterialPointersRetainValidMaterialAndNode
         RadientImport::ImportedDocument             Scene;
         RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
         Scene.Materials.push_back(Case.MissingMaterial ? RefCntAutoPtr<IRadientMaterialAsset>{} :
-                                                         ConvertMaterial(Model.Materials[0], nullptr, 0, DefinitionCI));
-        Scene.Materials.push_back(ConvertMaterial(Model.Materials[1], nullptr, 0, DefinitionCI));
+                                                         ConvertMaterial(Model.Materials[0], {}, DefinitionCI));
+        Scene.Materials.push_back(ConvertMaterial(Model.Materials[1], {}, DefinitionCI));
         ASSERT_EQ(RadientGLTFConverter::ExtractSceneGraph(Model, Scene, pAssetManager, pDocument.get()), RADIENT_STATUS_OK);
         ASSERT_EQ(Scene.Animations.size(), 1u);
         const RadientAnimationClipDesc& Clip = Scene.Animations[0].pClip->GetDesc();

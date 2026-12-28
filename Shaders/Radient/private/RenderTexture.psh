@@ -1,0 +1,53 @@
+#include "FullScreenTriangleVSOutput.fxh"
+#include "AtlasSampling.fxh"
+
+Texture2DArray g_Texture;
+SamplerState   g_Texture_sampler;
+
+cbuffer cbRenderTextureAttribs
+{
+    float4 UVScaleBias;
+    float2 FitScale;
+    float2 FitBias;
+    float  TextureSlice;
+    uint   MipLevelCount;
+    uint   Swizzle;
+    uint   CoversEntireSlice;
+}
+
+// See PackSwizzle(). Keep the vector index valid even for constant selectors.
+float SelectComponent(float4 Texel, uint Index)
+{
+    return Index < 4u ? Texel[Index & 3u] : float(Index - 4u);
+}
+
+void main(in  FullScreenTriangleVSOutput VSOut,
+          out float4                     Color : SV_Target0)
+{
+    // The asset's first row is at the top, including on GL.
+    const float2 Pos = VSOut.f2NormalizedXY * FitScale + FitBias;
+    const float2 UV  = Pos * float2(0.5, -0.5) + float2(0.5, 0.5);
+    float4 Texel;
+    if (CoversEntireSlice != 0u)
+        Texel = g_Texture.Sample(g_Texture_sampler, float3(UV, TextureSlice));
+    else
+        Texel = SampleTextureAtlasLinearClamp(g_Texture, g_Texture_sampler, UV, TextureSlice, UVScaleBias, MipLevelCount);
+
+    float3 RGB;
+    if (max(abs(Pos.x), abs(Pos.y)) > 1.0)
+    {
+        RGB = float3(0.012, 0.012, 0.012);
+    }
+    else
+    {
+        const float4 Mapped = float4(SelectComponent(Texel, Swizzle & 255u),
+                                     SelectComponent(Texel, (Swizzle >> 8u) & 255u),
+                                     SelectComponent(Texel, (Swizzle >> 16u) & 255u),
+                                     SelectComponent(Texel, Swizzle >> 24u));
+        const uint2 Tile = uint2(VSOut.f4PixelPos.xy) / 8u;
+        const float Gray = ((Tile.x ^ Tile.y) & 1u) != 0u ? 0.16 : 0.27;
+        RGB = lerp(float3(Gray, Gray, Gray), Mapped.rgb, saturate(Mapped.a));
+    }
+
+    Color = float4(RGB, 1.0);
+}

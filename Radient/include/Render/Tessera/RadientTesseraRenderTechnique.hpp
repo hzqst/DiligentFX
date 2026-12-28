@@ -27,11 +27,12 @@
 #pragma once
 
 #include "Render/Tessera/Passes/RadientTesseraGeometryPass.hpp"
-#include "Render/Tessera/Passes/RadientTesseraPostProcessPipeline.hpp"
+#include "Render/Tessera/Passes/RadientTesseraOITAttenuationPass.hpp"
 #include "Render/Tessera/Passes/RadientTesseraSkyboxPass.hpp"
 #include "Render/RadientRenderTechnique.hpp"
 #include "Render/Tessera/RadientTesseraDrawableCache.hpp"
 #include "Render/Tessera/RadientTesseraGeometryRenderer.hpp"
+#include "Render/Tessera/RadientTesseraPostFX.hpp"
 
 #include "RefCntAutoPtr.hpp"
 #include "ThreadPool.h"
@@ -43,6 +44,7 @@ namespace Diligent
 {
 
 class RadientAssetManagerImpl;
+class RadientViewImpl;
 
 /// Rasterization-based Radient render technique.
 class RadientTesseraRenderTechnique final : public IRadientRenderTechnique
@@ -68,7 +70,8 @@ private:
                          Uint32                            MaxActiveMorphTargetCount) :
             WeakScene{pScene},
             DrawableCache{JointBuffer, nullptr, MaxActiveMorphTargetCount},
-            GeometryPass{EnableAsyncPipelineCompilation}
+            GeometryPass{EnableAsyncPipelineCompilation},
+            OITLayersPass{EnableAsyncPipelineCompilation, PBR_Renderer::PSO_FLAG_NONE, PBR_Renderer::RenderPassType::OITLayers}
         {}
 
         RefCntWeakPtr<IRadientScene> WeakScene;
@@ -77,6 +80,8 @@ private:
         // the same scene-specific identity domain.
         RadientTesseraDrawableCache DrawableCache;
         RadientTesseraGeometryPass  GeometryPass;
+        RadientTesseraGeometryPass  OITLayersPass;
+        bool                        UseOIT = false;
 
         // Deformation data is prepared lazily by the first view that uses this
         // scene during a renderer frame. Later views reuse the same snapshot.
@@ -87,15 +92,15 @@ private:
 
     struct ViewRenderState
     {
-        ViewRenderState(IRadientView* pView, float PostFXTransitionDuration) :
+        ViewRenderState(IRadientView* pView, RadientTesseraCompositionPass::PSOCache& CompositionPSOs) :
             WeakView{pView},
-            PostProcessPipeline{PostFXTransitionDuration}
+            PostFX{CompositionPSOs}
         {}
 
-        RefCntWeakPtr<IRadientView>       WeakView;
-        RadientFrameRenderTargets         FrameTargets;
-        RadientTesseraFrameHistory        FrameHistory;
-        RadientTesseraPostProcessPipeline PostProcessPipeline;
+        RefCntWeakPtr<IRadientView> WeakView;
+        RadientFrameRenderTargets   FrameTargets;
+        RadientTesseraFrameHistory  FrameHistory;
+        RadientTesseraPostFX        PostFX;
     };
 
     SceneRenderState* FindSceneRenderState(const IRadientScene* pScene);
@@ -104,6 +109,10 @@ private:
     ViewRenderState* FindViewRenderState(IRadientView* pView);
     ViewRenderState& GetOrCreateViewRenderState(IRadientView* pView);
 
+    RADIENT_STATUS RenderSkybox(IDeviceContext*                  pContext,
+                                const RadientViewImpl&           View,
+                                const RadientFrameRenderTargets& Targets);
+
     RADIENT_STATUS ValidateActiveViewContext(const RadientRenderContext& Context,
                                              const Char*                 Operation) const;
 
@@ -111,8 +120,10 @@ private:
     RefCntAutoPtr<IThreadPool>             m_pThreadPool;
     RefCntAutoPtr<RadientAssetManagerImpl> m_pAssetManager;
 
-    RadientTesseraGeometryRenderer m_GeometryRenderer;
-    RadientTesseraSkyboxPass       m_SkyboxPass;
+    RadientTesseraGeometryRenderer          m_GeometryRenderer;
+    RadientTesseraSkyboxPass                m_SkyboxPass;
+    RadientTesseraOITAttenuationPass        m_OITAttenuationPass;
+    RadientTesseraCompositionPass::PSOCache m_CompositionPSOs;
 
     bool  m_EnableAsyncPipelineCompilation = true;
     float m_PostFXTransitionDuration       = 1.f;
@@ -127,6 +138,7 @@ private:
     std::vector<std::unique_ptr<ViewRenderState>> m_ViewRenderStates;
 
     RefCntAutoPtr<IShaderResourceBinding> m_pFrameSRB;
+    RefCntAutoPtr<IShaderResourceBinding> m_pTransparentFrameSRB;
     ViewRenderState*                      m_pActiveViewState  = nullptr;
     SceneRenderState*                     m_pActiveSceneState = nullptr;
     bool                                  m_ViewActive        = false;

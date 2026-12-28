@@ -94,7 +94,8 @@ public:
 
     RADIENT_STATUS CreateMeshVertexData(IThreadPool&                             ThreadPool,
                                         std::unique_ptr<RadientMeshVertexSource> pVertexSource,
-                                        IRadientMeshVertexData**                 ppVertexData);
+                                        IRadientMeshVertexData**                 ppVertexData,
+                                        bool                                     RequirePositionBounds = true);
 
     RADIENT_STATUS CreateMeshMorphTargetData(IThreadPool&                              ThreadPool,
                                              std::unique_ptr<RadientMorphTargetSource> pMorphTargetSource,
@@ -116,6 +117,10 @@ public:
     // thread.
     static RadientDrawableMeshResolveResult GetDrawableMesh(IRadientMeshAsset* pMesh,
                                                             bool               RequireGPUResourcesReady);
+
+    // Borrows the per-view descriptor once CPU geometry is ready, regardless
+    // of material or GPU readiness. The caller must keep the mesh alive.
+    static RADIENT_STATUS GetMeshDesc(IRadientMeshAsset* pMesh, const RadientMeshAssetDesc*& pDesc);
 
     // Reports CPU-side mesh readiness: mesh source/view processing and material
     // load dependencies. OK does not imply GPU buffers exist or that GPU copy

@@ -141,6 +141,42 @@ DILIGENT_TYPED_ENUM(RADIENT_SKYBOX_SOURCE, Uint8)
     RADIENT_SKYBOX_SOURCE_COUNT
 };
 
+/// Bitmask selecting the world-space planes and axes drawn when RadientGridDesc::Enabled is true.
+/// Plane and axis flags can be combined independently.
+DILIGENT_TYPED_ENUM(RADIENT_GRID_FLAGS, Uint32)
+{
+    /// Draws no grid planes or axes.
+    RADIENT_GRID_FLAG_NONE     = 0u,
+
+    /// Draws grid lines on the world XY plane (Z = 0).
+    RADIENT_GRID_FLAG_PLANE_XY = 1u << 0u,
+
+    /// Draws grid lines on the world XZ plane (Y = 0).
+    RADIENT_GRID_FLAG_PLANE_XZ = 1u << 1u,
+
+    /// Draws grid lines on the world YZ plane (X = 0).
+    RADIENT_GRID_FLAG_PLANE_YZ = 1u << 2u,
+
+    /// Draws the world X axis.
+    RADIENT_GRID_FLAG_AXIS_X   = 1u << 3u,
+
+    /// Draws the world Y axis.
+    RADIENT_GRID_FLAG_AXIS_Y   = 1u << 4u,
+
+    /// Draws the world Z axis.
+    RADIENT_GRID_FLAG_AXIS_Z   = 1u << 5u,
+
+    /// Draws the XZ plane and the X and Z axes.
+    RADIENT_GRID_FLAGS_DEFAULT = RADIENT_GRID_FLAG_PLANE_XZ | RADIENT_GRID_FLAG_AXIS_X | RADIENT_GRID_FLAG_AXIS_Z,
+
+    /// Highest individual flag bit, for iterating over grid flags.
+    RADIENT_GRID_FLAG_LAST     = RADIENT_GRID_FLAG_AXIS_Z,
+
+    /// Selects all three planes and all three axes.
+    RADIENT_GRID_FLAGS_ALL     = (RADIENT_GRID_FLAG_LAST << 1u) - 1u
+};
+DEFINE_FLAG_ENUM_OPERATORS(RADIENT_GRID_FLAGS)
+
 // clang-format on
 
 /// Custom AgX tone mapping parameters.
@@ -528,6 +564,72 @@ struct RadientEnvironmentDesc
 };
 typedef struct RadientEnvironmentDesc RadientEnvironmentDesc;
 
+/// World-space coordinate grid drawn through the origin. Grid spacing adapts to the view.
+struct RadientGridDesc
+{
+    /// Enables the grid for this view. While disabled, flags and finite line settings are stored as supplied.
+    Bool Enabled DEFAULT_INITIALIZER(False);
+
+    /// Selects the planes and axes to render.
+    RADIENT_GRID_FLAGS Flags DEFAULT_INITIALIZER(RADIENT_GRID_FLAGS_DEFAULT);
+
+    /// Linear RGB color of the major grid lines. Components must always be finite. When enabled, they must also be nonnegative.
+    RadientFloat3 MajorLineColor DEFAULT_INITIALIZER({0.4f, 0.4f, 0.4f});
+
+    /// Linear RGB color of the subdivisions between major grid lines. Components must always be finite. When enabled, they must also be nonnegative.
+    RadientFloat3 MinorLineColor DEFAULT_INITIALIZER({0.1f, 0.1f, 0.1f});
+
+    /// Width of grid lines in render-target pixels. Must always be finite. When enabled, it must also be positive.
+    Float32 LineWidth DEFAULT_INITIALIZER(2.f);
+
+#if DILIGENT_CPP_INTERFACE
+    constexpr bool operator==(const RadientGridDesc& Rhs) const
+    {
+        return Enabled == Rhs.Enabled && Flags == Rhs.Flags &&
+            MajorLineColor == Rhs.MajorLineColor && MinorLineColor == Rhs.MinorLineColor &&
+            LineWidth == Rhs.LineWidth;
+    }
+
+    constexpr bool operator!=(const RadientGridDesc& Rhs) const
+    {
+        return !(*this == Rhs);
+    }
+#endif
+};
+typedef struct RadientGridDesc RadientGridDesc;
+
+/// Screen-space outline for the view's selection.
+struct RadientSelectionOutlineDesc
+{
+    /// Enables the outline for this view.
+    Bool Enabled DEFAULT_INITIALIZER(False);
+
+    /// Width in output pixels. Must be finite and nonnegative. Zero suppresses the outline.
+    Float32 Width DEFAULT_INITIALIZER(4.f);
+
+    /// Display-linear RGBA color for visible surfaces. RGB must be finite and
+    /// nonnegative, and alpha must be in [0, 1].
+    RadientFloat4 VisibleColor DEFAULT_INITIALIZER({1.f, 0.675f, 0.25f, 1.f});
+
+    /// Display-linear RGBA color for occluded surfaces. The same constraints
+    /// as VisibleColor apply. Zero alpha suppresses the occluded outline.
+    RadientFloat4 OccludedColor DEFAULT_INITIALIZER({0.375f, 0.375f, 0.125f, 0.5f});
+
+#if DILIGENT_CPP_INTERFACE
+    constexpr bool operator==(const RadientSelectionOutlineDesc& Rhs) const
+    {
+        return Enabled == Rhs.Enabled && Width == Rhs.Width &&
+            VisibleColor == Rhs.VisibleColor && OccludedColor == Rhs.OccludedColor;
+    }
+
+    constexpr bool operator!=(const RadientSelectionOutlineDesc& Rhs) const
+    {
+        return !(*this == Rhs);
+    }
+#endif
+};
+typedef struct RadientSelectionOutlineDesc RadientSelectionOutlineDesc;
+
 /// View description.
 ///
 /// A view describes one persistent way to render a scene: which scene is
@@ -580,6 +682,12 @@ struct RadientViewDesc
 
     /// Depth-of-field settings.
     RadientDepthOfFieldDesc DepthOfField DEFAULT_INITIALIZER({});
+
+    /// Coordinate grid settings.
+    RadientGridDesc Grid DEFAULT_INITIALIZER({});
+
+    /// Selection outline settings.
+    RadientSelectionOutlineDesc SelectionOutline DEFAULT_INITIALIZER({});
 };
 typedef struct RadientViewDesc RadientViewDesc;
 
@@ -597,13 +705,18 @@ static DILIGENT_CONSTEXPR INTERFACE_ID IID_RadientView =
 // clang-format off
 
 /// Persistent render view interface.
+///
+/// Each view is permanently associated with the renderer that created it
+/// and can only be rendered by that renderer. A view does not retain its
+/// renderer and may outlive it, but cannot be rendered after the renderer is destroyed.
 DILIGENT_BEGIN_INTERFACE(IRadientView, IObject)
 {
     /// Returns the view description.
     VIRTUAL const RadientViewDesc REF METHOD(GetDesc)(THIS) CONST PURE;
 
-    /// Sets the scene rendered by the view.
-    /// See IRadientScene for scene-renderer lifetime restrictions.
+    /// Sets the scene rendered by the view. The view remains associated with
+    /// its creating renderer. See IRadientScene for scene-renderer lifetime
+    /// restrictions. Changing the scene clears the view's selection.
     VIRTUAL RADIENT_STATUS METHOD(SetScene)(THIS_
                                             IRadientScene* pScene) PURE;
 
@@ -658,6 +771,41 @@ DILIGENT_BEGIN_INTERFACE(IRadientView, IObject)
     /// Sets depth-of-field settings.
     VIRTUAL RADIENT_STATUS METHOD(SetDepthOfField)(THIS_
                                                    const RadientDepthOfFieldDesc REF DepthOfField) PURE;
+
+    /// Replaces the coordinate grid settings for this view.
+    VIRTUAL RADIENT_STATUS METHOD(SetGrid)(THIS_
+                                           const RadientGridDesc REF Grid) PURE;
+
+    /// Replaces the selection outline settings for this view.
+    /// Color and width constraints apply even while the outline is disabled.
+    VIRTUAL RADIENT_STATUS METHOD(SetSelectionOutline)(THIS_
+                                                        const RadientSelectionOutlineDesc REF Outline) PURE;
+
+    /// Replaces the explicit selection with a copy of the supplied entity IDs.
+    /// Each ID must identify a live entity in this view's scene. A zero count
+    /// clears the selection. Duplicate IDs and input order have no effect.
+    /// When the view resolves its selection for outlining, it removes IDs of
+    /// destroyed entities. Until then, the getters include those IDs.
+    /// Returns RADIENT_STATUS_INVALID_ARGUMENT for a nonzero count without an
+    /// array or scene, or for an ID that does not identify a live entity.
+    /// Invalid input leaves the previous selection in place.
+    VIRTUAL RADIENT_STATUS METHOD(SetSelectedEntities)(THIS_
+                                                        const RadientEntityID* pEntities,
+                                                        Uint32                 EntityCount) PURE;
+
+    /// Returns the number of entity IDs in the stored explicit selection.
+    VIRTUAL Uint32 METHOD(GetSelectedEntityCount)(THIS) CONST PURE;
+
+    /// Copies up to Capacity stored entity IDs to pEntities in ascending ID
+    /// order. NumEntitiesWritten is the smaller of Capacity and the selected
+    /// entity count. Use GetSelectedEntityCount() to size the output array.
+    /// Zero Capacity succeeds with zero IDs written and allows a null pEntities.
+    /// A null pEntities with nonzero Capacity returns RADIENT_STATUS_INVALID_ARGUMENT
+    /// and sets NumEntitiesWritten to zero.
+    VIRTUAL RADIENT_STATUS METHOD(GetSelectedEntities)(THIS_
+                                                        Uint32           Capacity,
+                                                        RadientEntityID* pEntities,
+                                                        Uint32 REF       NumEntitiesWritten) CONST PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -680,6 +828,7 @@ DILIGENT_END_INTERFACE
 #    define IRadientView_SetSSAO(This, ...)           CALL_IFACE_METHOD(RadientView, SetSSAO,         This, __VA_ARGS__)
 #    define IRadientView_SetSSR(This, ...)            CALL_IFACE_METHOD(RadientView, SetSSR,          This, __VA_ARGS__)
 #    define IRadientView_SetDepthOfField(This, ...)   CALL_IFACE_METHOD(RadientView, SetDepthOfField, This, __VA_ARGS__)
+#    define IRadientView_SetGrid(This, ...)           CALL_IFACE_METHOD(RadientView, SetGrid,         This, __VA_ARGS__)
 
 #endif
 

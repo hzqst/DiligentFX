@@ -28,7 +28,9 @@
 
 #include "Assets/RadientAssetManagerImpl.hpp"
 #include "Assets/RadientAssetStatus.hpp"
+#include "Assets/RadientMaterialAssetManager.hpp"
 #include "Scene/RadientSceneImpl.hpp"
+#include "Utilities/RadientAbseilInlinedVector.hpp"
 
 #include "Cast.hpp"
 #include "DebugUtilities.hpp"
@@ -47,20 +49,20 @@ size_t RadientTesseraDrawableCache::SkinDataKey::Hasher::operator()(const SkinDa
 namespace
 {
 
-PBR_Renderer::ALPHA_MODE ToPBRAlphaMode(RADIENT_MATERIAL_SURFACE_MODE SurfaceMode) noexcept
+RadientDrawListType GetDrawListType(const RadientTesseraMaterialData& Material) noexcept
 {
-    static_assert(static_cast<PBR_Renderer::ALPHA_MODE>(RADIENT_MATERIAL_SURFACE_MODE_OPAQUE) == PBR_Renderer::ALPHA_MODE_OPAQUE, "Radient opaque surface mode must match PBR alpha mode");
-    static_assert(static_cast<PBR_Renderer::ALPHA_MODE>(RADIENT_MATERIAL_SURFACE_MODE_MASKED) == PBR_Renderer::ALPHA_MODE_MASK, "Radient masked surface mode must match PBR alpha mode");
-    static_assert(static_cast<PBR_Renderer::ALPHA_MODE>(RADIENT_MATERIAL_SURFACE_MODE_TRANSPARENT) == PBR_Renderer::ALPHA_MODE_BLEND, "Radient transparent surface mode must match PBR alpha mode");
-
-    const auto AlphaMode = static_cast<PBR_Renderer::ALPHA_MODE>(SurfaceMode);
-    if (AlphaMode < PBR_Renderer::ALPHA_MODE_OPAQUE ||
-        AlphaMode >= PBR_Renderer::ALPHA_MODE_NUM_MODES)
+    switch (Material.GetSurfaceMode())
     {
-        UNEXPECTED("Unexpected Radient material surface mode");
-        return PBR_Renderer::ALPHA_MODE_OPAQUE;
+        case RADIENT_MATERIAL_SURFACE_MODE_OPAQUE:
+            return RadientDrawListType::Opaque;
+        case RADIENT_MATERIAL_SURFACE_MODE_MASKED:
+            return RadientDrawListType::Masked;
+        case RADIENT_MATERIAL_SURFACE_MODE_TRANSPARENT:
+            return RadientDrawListType::Transparent;
+        default:
+            UNEXPECTED("Unexpected Radient material surface mode");
+            return RadientDrawListType::Opaque;
     }
-    return AlphaMode;
 }
 
 class RadientAssetDrawableMeshProvider final : public IRadientDrawableMeshProvider
@@ -83,6 +85,64 @@ IRadientDrawableMeshProvider& GetDefaultDrawableMeshProvider()
     return Provider;
 }
 
+using MaterialOverrides = absl::InlinedVector<IRadientMaterialAsset*, 8>;
+
+MaterialOverrides BuildMaterialOverrides(const RadientMaterialBindingsComponent* pBindings, size_t FirstPrimitive, size_t PrimitiveCount)
+{
+    if (pBindings == nullptr || pBindings->BindingCount == 0)
+        return {};
+
+    MaterialOverrides Overrides(PrimitiveCount, nullptr);
+    for (Uint32 Index = 0; Index < pBindings->BindingCount; ++Index)
+    {
+        const RadientMaterialBinding& Binding = pBindings->pBindings[Index];
+        if (Binding.PrimitiveIndex >= FirstPrimitive && Binding.PrimitiveIndex < FirstPrimitive + PrimitiveCount)
+        {
+            Overrides[Binding.PrimitiveIndex - FirstPrimitive] = Binding.pMaterial;
+        }
+    }
+    return Overrides;
+}
+
+// Only pending materials delay expansion. Empty handles and failed materials
+// are skipped when the remaining primitives are added to their draw lists.
+RADIENT_STATUS ResolvePrimitiveMaterials(const RadientDrawableMesh&                               Mesh,
+                                         size_t                                                   FirstPrimitive,
+                                         const RadientMaterialBindingsComponent*                  pBindings,
+                                         const RadientTesseraMaterialResolveContext&              Context,
+                                         std::vector<RadientTesseraMaterialDataMap::ValueHandle>& MaterialData)
+{
+    const MaterialOverrides Overrides = BuildMaterialOverrides(pBindings, FirstPrimitive, MaterialData.size());
+    RADIENT_STATUS          Status    = RADIENT_STATUS_OK;
+    for (size_t Index = 0; Index < MaterialData.size(); ++Index)
+    {
+        const RadientDrawableMeshPrimitive& Primitive = Mesh.Primitives[FirstPrimitive + Index];
+        IRadientMaterialAsset* const        pOverride = Overrides.empty() ? nullptr : Overrides[Index];
+        IRadientMaterialAsset* const        pMaterial = pOverride != nullptr ? pOverride : Primitive.pMaterialAsset;
+        if (Primitive.ElementCount == 0 || pMaterial == nullptr)
+        {
+            continue;
+        }
+
+        // Mesh readiness covers the authored materials. An override can still
+        // be waiting for its own textures when the geometry becomes available.
+        RADIENT_STATUS MaterialStatus = pOverride != nullptr ?
+            RadientMaterialAssetManager::GetGPUResourceStatus(pOverride) :
+            RADIENT_STATUS_OK;
+        if (MaterialStatus == RADIENT_STATUS_OK)
+        {
+            RadientTesseraMaterialResolveResult Result = Context.pMaterialCache->Resolve(Context.ThreadPool, pMaterial);
+            MaterialStatus                             = Result.Data ? Result.Data->GetGPUResourceStatus() : Result.Status;
+            MaterialData[Index]                        = std::move(Result.Data);
+        }
+        if (MaterialStatus == RADIENT_STATUS_PENDING)
+        {
+            Status = RADIENT_STATUS_PENDING;
+        }
+    }
+    return Status;
+}
+
 } // namespace
 
 RadientTesseraDrawableCache::RadientTesseraDrawableCache(
@@ -99,7 +159,6 @@ RADIENT_STATUS RadientTesseraDrawableCache::SyncScene(
     const IRadientScene&                        Scene,
     const RadientTesseraMaterialResolveContext& MaterialResolveContext)
 {
-    m_DrawableChanges.clear();
     m_LightChanges.clear();
 
     const RadientSceneRevisions& SceneRevisions = Scene.GetSceneRevisions();
@@ -108,8 +167,6 @@ RADIENT_STATUS RadientTesseraDrawableCache::SyncScene(
 
     const bool UpdateRenderables = (m_SceneRevisions.Drawables != SceneRevisions.Drawables);
     const bool UpdateLights      = (m_SceneRevisions.Lights != SceneRevisions.Lights);
-    const bool UpdateDeformationVisibility =
-        UpdateRenderables || m_SceneRevisions.Visibility != SceneRevisions.Visibility;
 
     const RadientSceneImpl*                            pSceneImpl     = ClassPtrCast<const RadientSceneImpl>(&Scene);
     const RadientSceneState&                           State          = pSceneImpl->GetState();
@@ -159,7 +216,7 @@ RADIENT_STATUS RadientTesseraDrawableCache::SyncScene(
             });
     }
 
-    ResolvePendingRenderableMeshes(MaterialResolveContext);
+    ResolvePendingRenderableMeshes(State, MaterialResolveContext);
 
     if (UpdateLights)
     {
@@ -177,9 +234,12 @@ RADIENT_STATUS RadientTesseraDrawableCache::SyncScene(
             });
     }
 
-    // Pending meshes can acquire geometry bindings without a scene revision change.
-    if (UpdateDeformationVisibility || !m_DrawableChanges.empty())
+    // A pending mesh can acquire its first morph state without a scene edit.
+    if (m_DeformationAttachmentsChanged || m_SceneRevisions.Visibility != SceneRevisions.Visibility)
+    {
         RebuildVisibleDeformationDataLists();
+        m_DeformationAttachmentsChanged = false;
+    }
 
     m_SceneRevisions = SceneRevisions;
 
@@ -200,17 +260,11 @@ RADIENT_STATUS RadientTesseraDrawableCache::SyncMaterialState(const RadientTesse
         if (Dependents.RenderStateRevision == Material.GetRenderStateRevision())
             continue;
 
-        const PBR_Renderer::ALPHA_MODE AlphaMode = ToPBRAlphaMode(Material.GetSurfaceMode());
+        const RadientDrawListType Type = GetDrawListType(Material);
         for (const RadientDrawableID DrawableID : Dependents.DrawableIDs)
         {
-            RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
-            if (Slot.AlphaMode != AlphaMode)
-            {
-                RemoveDrawableFromDrawList(DrawableID);
-                Slot.AlphaMode     = AlphaMode;
-                Slot.DrawListIndex = m_DrawLists.Add(AlphaMode, DrawableID);
-            }
-            // Double-sided changes keep the alpha list but still select a new PSO.
+            UpdateDrawListMembership(DrawableID, Type);
+            // Double-sided changes keep the draw list but still select a new PSO.
             RecordDrawableChange(DrawableID, RadientDrawableChangeType::Updated);
         }
         Dependents.RenderStateRevision = Material.GetRenderStateRevision();
@@ -265,16 +319,15 @@ void RadientTesseraDrawableCache::ProcessRenderableMeshAddedOrUpdated(
     {
         record_it = m_Renderables.emplace(Mesh.Entity, RenderableRecord{}).first;
     }
-    RenderableRecord& Record      = record_it->second;
-    const bool        MeshChanged = !IsNewRecord && (Record.pMesh != Mesh.Mesh.pMesh);
-
-    if (IsNewRecord || MeshChanged)
+    RenderableRecord& Record = record_it->second;
+    if (IsNewRecord || Record.pMesh != Mesh.Mesh.pMesh)
     {
         RemoveRenderableDrawables(Record);
         m_PendingMaterialData.erase(Mesh.Entity);
 
-        Record.pMesh             = Mesh.Mesh.pMesh;
-        Record.PendingResolution = false;
+        // A queued retry belongs to the entity. It will use the latest mesh and primitive.
+        Record.pMesh          = Mesh.Mesh.pMesh;
+        Record.PrimitiveIndex = Mesh.Renderer.PrimitiveIndex;
     }
 
     Record.pRenderer         = &Mesh.Renderer;
@@ -295,24 +348,22 @@ void RadientTesseraDrawableCache::ProcessRenderableMeshAddedOrUpdated(
     if (Record.pMorphState != nullptr)
         Record.pMorphState->pEffectiveVisible = Record.pEffectiveVisible;
 
-    if (Record.DrawableIDs.empty())
-    {
-        TryExpandRenderable(Mesh.Entity, Record, MaterialResolveContext);
-    }
-    else
-    {
-        for (const RadientDrawableID DrawableID : Record.DrawableIDs)
-        {
-            VERIFY(DrawableID < m_DrawableSlots.size(), "Invalid drawable ID in renderable record");
-            RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
-            VERIFY(Slot.IsValid(), "Renderable record references an invalid drawable slot");
+    const bool PrimitiveChanged     = Record.PrimitiveIndex != Mesh.Renderer.PrimitiveIndex;
+    const bool BindingsChanged      = Record.MaterialBindingsRevision != Mesh.MaterialBindingsRevision;
+    Record.MaterialBindingsRevision = Mesh.MaterialBindingsRevision;
+    if (PrimitiveChanged && Record.PendingResolution)
+        return; // The queued retry will replace the old drawables in this sync.
 
-            Slot.pRenderer         = Record.pRenderer;
-            Slot.pWorldMatrix      = Record.pWorldMatrix;
-            Slot.pEffectiveVisible = Record.pEffectiveVisible;
-            Slot.pSkinAttachment   = Record.pSkinAttachment.get();
-            RecordDrawableChange(DrawableID, RadientDrawableChangeType::Updated);
-        }
+    if ((PrimitiveChanged || BindingsChanged || Record.DrawableIDs.empty()) && !Record.PendingResolution)
+    {
+        if (TryExpandRenderable(Mesh.Entity, Record, Mesh.pMaterialBindings, MaterialResolveContext))
+            return;
+    }
+
+    for (const RadientDrawableID DrawableID : Record.DrawableIDs)
+    {
+        RefreshDrawableSceneReferences(DrawableID, Record);
+        RecordDrawableChange(DrawableID, RadientDrawableChangeType::Updated);
     }
 }
 
@@ -361,6 +412,7 @@ void RadientTesseraDrawableCache::UpdateRenderableSkin(RenderableRecord&        
             RadientTesseraSkinAttachment{*Entry.pSkinData});
         Record.pSkinAttachment->CacheEntryAttachmentIndex = Entry.Attachments.size();
         Entry.Attachments.push_back(Record.pSkinAttachment.get());
+        m_DeformationAttachmentsChanged = true;
     }
 
     Record.pSkinAttachment->pEffectiveVisible = Record.pEffectiveVisible;
@@ -376,6 +428,7 @@ void RadientTesseraDrawableCache::RemoveRenderableSkin(RenderableRecord& Record)
     if (Record.pSkinAttachment == nullptr)
         return;
 
+    m_DeformationAttachmentsChanged          = true;
     RadientTesseraSkinAttachment& Attachment = *Record.pSkinAttachment;
     RadientTesseraSkinData&       SkinData   = Attachment.SkinData;
     const SkinDataKey             Key{SkinData.GetSkin(), SkinData.GetPose()};
@@ -437,6 +490,7 @@ void RadientTesseraDrawableCache::InitializeRenderableMorph(RenderableRecord&   
             RenderableMorphState{*Entry.pMorphData});
         Record.pMorphState->CacheEntryIndex = Entry.Renderables.size();
         Entry.Renderables.push_back(Record.pMorphState.get());
+        m_DeformationAttachmentsChanged = true;
     }
 
     Record.pMorphState->pEffectiveVisible = Record.pEffectiveVisible;
@@ -447,9 +501,10 @@ void RadientTesseraDrawableCache::RemoveRenderableMorph(RenderableRecord& Record
     if (Record.pMorphState == nullptr)
         return;
 
+    m_DeformationAttachmentsChanged    = true;
     RenderableMorphState&    State     = *Record.pMorphState;
     RadientTesseraMorphData& MorphData = State.MorphData;
-    const auto              It        = m_MorphDataCache.find(MorphData.GetWeights());
+    const auto               It        = m_MorphDataCache.find(MorphData.GetWeights());
     if (It == m_MorphDataCache.end() || It->second.pMorphData.get() != &MorphData)
     {
         UNEXPECTED("Renderable references morph data missing from the cache");
@@ -458,7 +513,7 @@ void RadientTesseraDrawableCache::RemoveRenderableMorph(RenderableRecord& Record
     }
 
     MorphDataCacheEntry& Entry = It->second;
-    size_t              Index = State.CacheEntryIndex;
+    size_t               Index = State.CacheEntryIndex;
     if (Index >= Entry.Renderables.size() || Entry.Renderables[Index] != &State)
     {
         UNEXPECTED("Morph renderable has an invalid cache entry index");
@@ -474,7 +529,7 @@ void RadientTesseraDrawableCache::RemoveRenderableMorph(RenderableRecord& Record
 
     RenderableMorphState* const pMovedState = Entry.Renderables.back();
     VERIFY(pMovedState != nullptr, "Morph data cache contains a null renderable");
-    Entry.Renderables[Index]    = pMovedState;
+    Entry.Renderables[Index]     = pMovedState;
     pMovedState->CacheEntryIndex = Index;
     Entry.Renderables.pop_back();
 
@@ -559,7 +614,7 @@ void RadientTesseraDrawableCache::ProcessRenderableLightAddedOrUpdated(const Rad
         // Removing and re-adding a light before synchronization is coalesced into
         // an update. The new component may occupy a different storage slot.
         m_LightLists.UpdateAt(It->second.Type, It->second.Index,
-                             {Light.Entity, Light.Light, Light.WorldMatrix, Light.EffectiveVisible});
+                              {Light.Entity, Light.Light, Light.WorldMatrix, Light.EffectiveVisible});
         RecordLightChange(Light.Entity, It->second.Type, RadientLightChangeType::Updated);
     }
 }
@@ -575,6 +630,7 @@ void RadientTesseraDrawableCache::ProcessRenderableLightRemoved(RadientEntityID 
 }
 
 void RadientTesseraDrawableCache::ResolvePendingRenderableMeshes(
+    const RadientSceneState&                    State,
     const RadientTesseraMaterialResolveContext& MaterialResolveContext)
 {
     m_PendingRenderableEntitiesScratch.clear();
@@ -590,11 +646,14 @@ void RadientTesseraDrawableCache::ResolvePendingRenderableMeshes(
         }
 
         RenderableRecord& Record = It->second;
-        if (!Record.PendingResolution || !Record.DrawableIDs.empty())
+        if (!Record.PendingResolution)
             continue;
 
         Record.PendingResolution = false;
-        TryExpandRenderable(Entity, Record, MaterialResolveContext);
+        // The scene may have replaced or removed the bindings since the last attempt.
+        RadientMaterialBindingsComponent Bindings;
+        State.GetMaterialBindings(Entity, Bindings);
+        TryExpandRenderable(Entity, Record, &Bindings, MaterialResolveContext);
     }
     m_PendingRenderableEntitiesScratch.clear();
 }
@@ -602,86 +661,82 @@ void RadientTesseraDrawableCache::ResolvePendingRenderableMeshes(
 bool RadientTesseraDrawableCache::TryExpandRenderable(
     RadientEntityID                             Entity,
     RenderableRecord&                           Record,
+    const RadientMaterialBindingsComponent*     pBindings,
     const RadientTesseraMaterialResolveContext& MaterialResolveContext)
 {
+    const bool PrimitiveChanged = Record.PrimitiveIndex != Record.pRenderer->PrimitiveIndex;
+    Record.PrimitiveIndex       = Record.pRenderer->PrimitiveIndex;
+
+    const auto DeferExpansion = [&]() {
+        // A pending binding change can keep the old geometry, a primitive switch cannot.
+        if (PrimitiveChanged)
+            RemoveRenderableDrawables(Record);
+        AddPendingResolution(Entity, Record);
+        return false;
+    };
+
     const RadientDrawableMeshResolveResult ResolveResult = m_MeshProvider.GetDrawableMesh(Record.pMesh);
     if (ResolveResult.Status == RADIENT_STATUS_PENDING)
-    {
-        AddPendingResolution(Entity, Record);
-        return false;
-    }
+        return DeferExpansion();
 
-    if (ResolveResult.Status != RADIENT_STATUS_OK)
-    {
-        m_PendingMaterialData.erase(Entity);
-        return false;
-    }
-
-    VERIFY(ResolveResult.pMesh != nullptr, "Drawable mesh provider returned ready status with null mesh data");
-    if (ResolveResult.pMesh == nullptr)
+    VERIFY(ResolveResult.Status != RADIENT_STATUS_OK || ResolveResult.pMesh != nullptr,
+           "Drawable mesh provider returned ready status with null mesh data");
+    if (ResolveResult.Status != RADIENT_STATUS_OK || ResolveResult.pMesh == nullptr)
     {
         m_PendingMaterialData.erase(Entity);
+        RemoveRenderableDrawables(Record);
         return false;
     }
 
-    const RadientDrawableMesh& Mesh = *ResolveResult.pMesh;
+    const RadientDrawableMesh& Mesh      = *ResolveResult.pMesh;
+    const bool                 RenderAll = Record.PrimitiveIndex == RADIENT_ALL_PRIMITIVES;
+    if (!RenderAll && Record.PrimitiveIndex >= Mesh.Primitives.size())
+    {
+        m_PendingMaterialData.erase(Entity);
+        RemoveRenderableDrawables(Record);
+        return true;
+    }
 
-    std::vector<RadientTesseraMaterialDataMap::ValueHandle> MaterialData;
     if (MaterialResolveContext.pMaterialCache == nullptr)
+        return DeferExpansion();
+
+    // Store only the selected materials. Drawable slots retain the original mesh indices.
+    const size_t FirstPrimitive = RenderAll ? 0 : Record.PrimitiveIndex;
+    const size_t PrimitiveCount = RenderAll ? Mesh.Primitives.size() : 1;
+
+    // Resolve before releasing the old slots or pending handles. They may be
+    // the last owners of a material shared by both selections.
+    std::vector<RadientTesseraMaterialDataMap::ValueHandle> MaterialData(PrimitiveCount);
+    if (ResolvePrimitiveMaterials(Mesh, FirstPrimitive, pBindings, MaterialResolveContext, MaterialData) == RADIENT_STATUS_PENDING)
     {
-        AddPendingResolution(Entity, Record);
-        return false;
-    }
-
-    bool HasPendingMaterial = false;
-    MaterialData.resize(Mesh.Primitives.size());
-    for (size_t PrimitiveIndex = 0; PrimitiveIndex < Mesh.Primitives.size(); ++PrimitiveIndex)
-    {
-        const RadientDrawableMeshPrimitive& Primitive = Mesh.Primitives[PrimitiveIndex];
-        if (Primitive.ElementCount == 0 || Primitive.pMaterialAsset == nullptr)
-            continue;
-
-        RadientTesseraMaterialResolveResult MaterialResult =
-            MaterialResolveContext.pMaterialCache->Resolve(
-                MaterialResolveContext.ThreadPool,
-                Primitive.pMaterialAsset);
-        if (!MaterialResult.Data)
-            continue;
-
-        const RADIENT_STATUS MaterialStatus = MaterialResult.Data->GetGPUResourceStatus();
-        if (MaterialStatus == RADIENT_STATUS_PENDING)
-            HasPendingMaterial = true;
-        else if (MaterialStatus != RADIENT_STATUS_OK)
-            continue;
-
-        MaterialData[PrimitiveIndex] = std::move(MaterialResult.Data);
-    }
-
-    if (HasPendingMaterial)
-    {
-        // The material cache stores weak values. Retain the resolved handles
-        // until the renderable is retried and they can move into drawable slots.
+        // The material cache stores weak values. Retain all resolved handles,
+        // including failures, while other materials are pending. Otherwise a
+        // failed material would be discarded and processed again on each retry.
         m_PendingMaterialData[Entity] = std::move(MaterialData);
-        AddPendingResolution(Entity, Record);
-        return false;
+        return DeferExpansion();
     }
 
     Record.PendingResolution = false;
     m_PendingMaterialData.erase(Entity);
-    RemoveRenderableDrawables(Record);
+    if (PrimitiveChanged)
+        RemoveRenderableDrawables(Record);
+    else
+        UpdateExistingPrimitiveMaterials(Record, FirstPrimitive, MaterialData);
 
     InitializeRenderableMorph(Record, Mesh);
     if (Record.pMorphState != nullptr)
         Record.pMorphState->GeometryAttachments.resize(Mesh.Geometries.size());
 
-    Record.DrawableIDs.reserve(Mesh.Primitives.size());
-    for (size_t PrimitiveIndex = 0; PrimitiveIndex < Mesh.Primitives.size(); ++PrimitiveIndex)
+    Record.DrawableIDs.reserve(PrimitiveCount);
+    for (size_t Index = 0; Index < PrimitiveCount; ++Index)
     {
-        const RadientDrawableMeshPrimitive& Primitive = Mesh.Primitives[PrimitiveIndex];
+        const size_t                        PrimitiveIndex = FirstPrimitive + Index;
+        const RadientDrawableMeshPrimitive& Primitive      = Mesh.Primitives[PrimitiveIndex];
         if (Primitive.ElementCount == 0)
             continue;
 
-        if (!MaterialData[PrimitiveIndex])
+        if (!MaterialData[Index] ||
+            MaterialData[Index]->GetGPUResourceStatus() != RADIENT_STATUS_OK)
             continue;
 
         if (Primitive.GeometryIndex >= Mesh.Geometries.size())
@@ -704,13 +759,11 @@ bool RadientTesseraDrawableCache::TryExpandRenderable(
             Slot.pMorphAttachment = &*Attachment;
         }
 
+        RefreshDrawableSceneReferences(DrawableID, Record);
         Slot.Entity             = Entity;
-        Slot.pRenderer          = Record.pRenderer;
-        Slot.pWorldMatrix       = Record.pWorldMatrix;
-        Slot.pEffectiveVisible  = Record.pEffectiveVisible;
-        Slot.pSkinAttachment    = Record.pSkinAttachment.get();
+        Slot.PrimitiveIndex     = static_cast<Uint32>(PrimitiveIndex);
         Slot.IsIndexed          = Primitive.IsIndexed;
-        Slot.MaterialData       = std::move(MaterialData[PrimitiveIndex]);
+        Slot.MaterialData       = std::move(MaterialData[Index]);
         Slot.pVertexPool        = Geometry.pVertexPool;
         Slot.pIndexAllocator    = Primitive.IsIndexed ? Geometry.pIndexAllocator : nullptr;
         Slot.VertexBufferMask   = Geometry.VertexBufferMask;
@@ -720,9 +773,9 @@ bool RadientTesseraDrawableCache::TryExpandRenderable(
         Slot.BaseVertex         = Geometry.BaseVertex;
         Slot.FirstElement       = Primitive.FirstElement;
         Slot.ElementCount       = Primitive.ElementCount;
-        Slot.AlphaMode          = ToPBRAlphaMode(Slot.MaterialData->GetSurfaceMode());
+        Slot.DrawListType       = GetDrawListType(*Slot.MaterialData);
 
-        Slot.DrawListIndex = m_DrawLists.Add(Slot.AlphaMode, DrawableID);
+        Slot.DrawListIndex = m_DrawLists.Add(Slot.DrawListType, DrawableID);
         AttachDrawableMaterial(DrawableID);
         Record.DrawableIDs.push_back(DrawableID);
         RecordDrawableChange(DrawableID, RadientDrawableChangeType::Added);
@@ -776,16 +829,67 @@ void RadientTesseraDrawableCache::FreeDrawableID(RadientDrawableID DrawableID)
     m_FreeDrawableIDs.push_back(DrawableID);
 }
 
+void RadientTesseraDrawableCache::RefreshDrawableSceneReferences(RadientDrawableID DrawableID, const RenderableRecord& Record)
+{
+    RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
+    Slot.pRenderer            = Record.pRenderer;
+    Slot.pWorldMatrix         = Record.pWorldMatrix;
+    Slot.pEffectiveVisible    = Record.pEffectiveVisible;
+    Slot.pSkinAttachment      = Record.pSkinAttachment.get();
+}
+
+// Consume handles for existing primitives so the expansion loop only allocates
+// slots for primitives that became drawable through the new bindings.
+void RadientTesseraDrawableCache::UpdateExistingPrimitiveMaterials(
+    RenderableRecord&                                        Record,
+    size_t                                                   FirstPrimitive,
+    std::vector<RadientTesseraMaterialDataMap::ValueHandle>& MaterialData)
+{
+    size_t Count = 0;
+    for (const RadientDrawableID DrawableID : Record.DrawableIDs)
+    {
+        RadientDrawableSlot&                       Slot     = m_DrawableSlots[DrawableID];
+        RadientTesseraMaterialDataMap::ValueHandle Material = std::move(MaterialData[Slot.PrimitiveIndex - FirstPrimitive]);
+        if (!Material || Material->GetGPUResourceStatus() != RADIENT_STATUS_OK)
+        {
+            FreeDrawableID(DrawableID);
+            continue;
+        }
+        if (Material.Get() != Slot.MaterialData.Get())
+        {
+            DetachDrawableMaterial(DrawableID);
+            Slot.MaterialData = std::move(Material);
+            AttachDrawableMaterial(DrawableID);
+            UpdateDrawListMembership(DrawableID, GetDrawListType(*Slot.MaterialData));
+        }
+        RefreshDrawableSceneReferences(DrawableID, Record);
+        RecordDrawableChange(DrawableID, RadientDrawableChangeType::Updated);
+        Record.DrawableIDs[Count++] = DrawableID;
+    }
+    Record.DrawableIDs.resize(Count);
+}
+
+void RadientTesseraDrawableCache::UpdateDrawListMembership(RadientDrawableID DrawableID, RadientDrawListType Type)
+{
+    RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
+    if (Slot.DrawListType == Type)
+        return;
+
+    RemoveDrawableFromDrawList(DrawableID);
+    Slot.DrawListType  = Type;
+    Slot.DrawListIndex = m_DrawLists.Add(Type, DrawableID);
+}
+
 void RadientTesseraDrawableCache::RemoveDrawableFromDrawList(RadientDrawableID DrawableID)
 {
     RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
     // Remove the drawable from its draw list.
-    const RadientDrawableID MovedDrawableID = m_DrawLists.RemoveAt(Slot.AlphaMode, Slot.DrawListIndex);
+    const RadientDrawableID MovedDrawableID = m_DrawLists.RemoveAt(Slot.DrawListType, Slot.DrawListIndex);
     if (MovedDrawableID != InvalidRadientDrawableID && MovedDrawableID != DrawableID)
     {
         VERIFY(MovedDrawableID < m_DrawableSlots.size(), "Draw list returned invalid moved drawable ID");
         RadientDrawableSlot& MovedSlot = m_DrawableSlots[MovedDrawableID];
-        VERIFY(MovedSlot.IsInDrawList() && MovedSlot.AlphaMode == Slot.AlphaMode,
+        VERIFY(MovedSlot.IsInDrawList() && MovedSlot.DrawListType == Slot.DrawListType,
                "Moved drawable slot does not match the draw list it was moved inside");
         MovedSlot.DrawListIndex = Slot.DrawListIndex;
     }

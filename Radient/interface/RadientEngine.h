@@ -31,7 +31,9 @@
 
 #include "RadientAssets.h"
 #include "RadientAnimation.h"
+#include "RadientPixelReadback.h"
 #include "RadientRenderer.h"
+#include "RadientRenderTarget.h"
 #include "RadientSceneImporter.h"
 #include "RadientSceneWriter.h"
 
@@ -131,6 +133,19 @@ DILIGENT_BEGIN_INTERFACE(IRadientEngine, IObject)
     VIRTUAL RADIENT_STATUS METHOD(CreateRenderer)(THIS_
                                                   const RadientRendererDesc REF Desc,
                                                   IRadientRenderer**            ppRenderer) PURE;
+
+    /// Creates a render target that can be shared by renderers.
+    /// Returns RADIENT_STATUS_INVALID_ARGUMENT if an explicit texture view has
+    /// an incompatible type. On failure, the output target is null.
+    VIRTUAL RADIENT_STATUS METHOD(CreateRenderTarget)(THIS_
+                                                      const RadientRenderTargetDesc REF Desc,
+                                                      IRadientRenderTarget**            ppTarget) PURE;
+
+    /// Creates a reusable pixel readback for renderers on this device. Staging
+    /// resources are allocated on the first ReadPixels() and reused when compatible.
+    /// Returns RADIENT_STATUS_INVALID_OPERATION on a CPU-only engine.
+    VIRTUAL RADIENT_STATUS METHOD(CreatePixelReadback)(THIS_
+                                                       IRadientPixelReadback** ppReadback) PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -145,6 +160,8 @@ DILIGENT_END_INTERFACE
 #    define IRadientEngine_CreateSceneImporter(This, ...) CALL_IFACE_METHOD(RadientEngine, CreateSceneImporter, This, __VA_ARGS__)
 #    define IRadientEngine_CreateAnimationRegistry(This, ...) CALL_IFACE_METHOD(RadientEngine, CreateAnimationRegistry, This, __VA_ARGS__)
 #    define IRadientEngine_CreateRenderer(This, ...)    CALL_IFACE_METHOD(RadientEngine, CreateRenderer,    This, __VA_ARGS__)
+#    define IRadientEngine_CreateRenderTarget(This, ...)  CALL_IFACE_METHOD(RadientEngine, CreateRenderTarget, This, __VA_ARGS__)
+#    define IRadientEngine_CreatePixelReadback(This, ...) CALL_IFACE_METHOD(RadientEngine, CreatePixelReadback, This, __VA_ARGS__)
 
 #endif
 

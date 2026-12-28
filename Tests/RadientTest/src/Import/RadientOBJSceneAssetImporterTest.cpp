@@ -25,6 +25,9 @@
  */
 
 #include "gtest/gtest.h"
+#include "TempDirectory.hpp"
+#include "Assets/RadientAssetResolver.hpp"
+#include <fstream>
 #include "TestingEnvironment.hpp"
 #include "ThreadPool.hpp"
 #include "Assets/RadientAssetManagerImpl.hpp"
@@ -38,6 +41,7 @@
 #include <cmath>
 #include <cstring>
 #include <functional>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -112,6 +116,49 @@ public:
 
 private:
     RefCntAutoPtr<IThreadPool> m_pThreadPool;
+};
+
+// The final mesh descriptor cannot tell us whether the importer supplied
+// position bounds or the vertex worker had to scan the stream again.
+class RecordingMeshImportServices final : public ObjectBase<IRadientMeshImportServices>
+{
+public:
+    using TBase = ObjectBase<IRadientMeshImportServices>;
+    RecordingMeshImportServices(IReferenceCounters* pRefCounters, IRadientMeshImportServices* pServices) :
+        TBase{pRefCounters},
+        m_pServices{pServices}
+    {}
+
+    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientMeshImportServices, TBase)
+
+    RADIENT_STATUS DILIGENT_CALL_TYPE CreateMeshVertexData(const RadientMeshVertexData& Data, IRadientMeshVertexData** ppData) override
+    {
+        if (Data.pPositionBounds != nullptr)
+        {
+            PositionBounds = *Data.pPositionBounds;
+        }
+        return m_pServices->CreateMeshVertexData(Data, ppData);
+    }
+
+    RADIENT_STATUS DILIGENT_CALL_TYPE CreateMeshIndexData(const RadientMeshIndexData& Data, IRadientMeshIndexData** ppData) override
+    {
+        return m_pServices->CreateMeshIndexData(Data, ppData);
+    }
+
+    RADIENT_STATUS DILIGENT_CALL_TYPE CreateMeshMorphTargetData(const RadientMeshMorphTargetData& Data, Uint32 VertexCount, IRadientMeshMorphTargetData** ppData) override
+    {
+        return m_pServices->CreateMeshMorphTargetData(Data, VertexCount, ppData);
+    }
+
+    RADIENT_STATUS DILIGENT_CALL_TYPE CreateMeshView(const RadientMeshViewCreateInfo& ViewCI, IRadientMeshAsset** ppMesh) override
+    {
+        return m_pServices->CreateMeshView(ViewCI, ppMesh);
+    }
+
+    std::optional<RadientBounds> PositionBounds;
+
+private:
+    RefCntAutoPtr<IRadientMeshImportServices> m_pServices;
 };
 
 class RadientOBJSceneAssetImporterTest : public testing::Test
@@ -208,6 +255,22 @@ TEST_F(RadientOBJSceneAssetImporterTest, BuiltInImporterLoadsAutomaticallyAndByI
         ASSERT_EQ(Desc.GeometryCount, 1u);
         EXPECT_EQ(Desc.pGeometries[0].VertexCount, 3u);
         EXPECT_EQ(Desc.pGeometries[0].IndexCount, 3u);
+        ASSERT_EQ(Desc.PrimitiveCount, 1u);
+
+        IRadientMaterialAsset* pCatalogMaterial = nullptr;
+        Uint32                 Written          = 0;
+        ASSERT_EQ(pScene->GetDesc().MaterialCount, 1u);
+        ASSERT_EQ(pScene->GetMaterials(0, 1, &pCatalogMaterial, Written), RADIENT_STATUS_OK);
+        ASSERT_EQ(Written, 1u);
+        ASSERT_NE(pCatalogMaterial, nullptr);
+        EXPECT_EQ(pCatalogMaterial, Desc.pPrimitives[0].pMaterial);
+        EXPECT_TRUE(pCatalogMaterial->IsReadOnly());
+        EXPECT_STREQ(pCatalogMaterial->GetName(), "Default Material");
+
+        IRadientTextureAsset* pTexture = nullptr;
+        EXPECT_EQ(pScene->GetDesc().TextureCount, 0u);
+        EXPECT_EQ(pScene->GetTextures(0, 1, &pTexture, Written), RADIENT_STATUS_OK);
+        EXPECT_EQ(Written, 0u);
     }
 }
 
@@ -215,17 +278,24 @@ TEST_F(RadientOBJSceneAssetImporterTest, SharesGeometryAndRetainsParsedBuffersAf
 {
     // Both object views reference one vertex/index domain. Processing starts
     // only after Import returns and the source text has been destroyed.
+    const RefCntAutoPtr<RecordingMeshImportServices> pRecorder{MakeNewRCObj<RecordingMeshImportServices>()(pServices.RawPtr())};
+    pServices = pRecorder;
     RadientImport::ImportedDocument Document;
-    ASSERT_EQ(Import("v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\ns 1\n"
+    ASSERT_EQ(Import("v 0 0 -2\nv 1 0 0\nv 0 1 0\nv 1 1 3\nv 99 99 99\ns 1\n"
                      "o First\nf 1 2 3\no Second\nf 2 4 3\n",
                      Document),
               RADIENT_STATUS_OK);
+    // The unified stream spans both objects and excludes the unused source vertex.
+    ASSERT_TRUE(pRecorder->PositionBounds.has_value());
+    EXPECT_EQ(*pRecorder->PositionBounds, (RadientBounds{{0, 0, -2}, {1, 1, 3}}));
     EXPECT_EQ(pResolver->GetStats().OpenCount, 0u);
     EXPECT_EQ(pSourceStats->AssetDataDestroyCount, 1u);
     ASSERT_EQ(Document.Meshes.size(), 2u);
     ASSERT_EQ(Document.Nodes.size(), 2u);
     EXPECT_EQ(Document.Nodes[0].Name, "First");
     EXPECT_EQ(Document.Nodes[1].Name, "Second");
+    EXPECT_STREQ(Document.Meshes[0]->GetName(), "First");
+    EXPECT_STREQ(Document.Meshes[1]->GetName(), "Second");
     EXPECT_GT(pThreadPool->GetQueueSize(), 0u);
     for (const RefCntAutoPtr<IRadientMeshAsset>& pMesh : Document.Meshes)
     {
@@ -242,6 +312,10 @@ TEST_F(RadientOBJSceneAssetImporterTest, SharesGeometryAndRetainsParsedBuffersAf
         EXPECT_EQ(Desc.pGeometries[0].VertexCount, 4u);
         EXPECT_EQ(Desc.pGeometries[0].IndexCount, 6u);
         ASSERT_EQ(Desc.PrimitiveCount, 1u);
+        // The two objects share position data but use opposite Z extrema.
+        const RadientBounds Expected{{0, 0, MeshIndex == 0 ? -2.f : 0.f}, {1, 1, MeshIndex == 0 ? 0.f : 3.f}};
+        EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, Expected);
+        EXPECT_EQ(Desc.LocalBounds, Expected);
         EXPECT_EQ(Desc.pPrimitives[0].FirstElement, MeshIndex * 3);
         EXPECT_EQ(Desc.pPrimitives[0].ElementCount, 3u);
         EXPECT_EQ(Desc.pPrimitives[0].pMaterial, pDefaultMaterial);
@@ -255,7 +329,7 @@ TEST_F(RadientOBJSceneAssetImporterTest, ConvertsMTLFactorsAndMaterialRanges)
             "newmtl Flat\nillum 0\nKd 0.7 0.8 0.9\n");
     RadientImport::ImportedDocument Document;
     ASSERT_EQ(Import(std::string{"mtllib materials/surface.mtl\nusemtl Paint\n"} + Triangle +
-                         "usemtl Flat\nf 1 2 3\n",
+                         "v 0 0 2\nusemtl Flat\nf 1 2 4\n",
                      Document),
               RADIENT_STATUS_OK);
     EXPECT_EQ(pResolver->GetStats().LastBaseURI, "memory://models/model.obj");
@@ -263,6 +337,10 @@ TEST_F(RadientOBJSceneAssetImporterTest, ConvertsMTLFactorsAndMaterialRanges)
     ASSERT_EQ(Testing::WaitForAssetLoad(Document.Meshes[0], *pThreadPool), RADIENT_STATUS_OK);
     const RadientMeshAssetDesc& Desc = Document.Meshes[0]->GetDesc();
     ASSERT_EQ(Desc.PrimitiveCount, 2u);
+    // Each material range keeps its own box while the mesh spans both triangles.
+    EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, (RadientBounds{{0, 0, 0}, {1, 1, 0}}));
+    EXPECT_EQ(Desc.pPrimitives[1].LocalBounds, (RadientBounds{{0, 0, 0}, {1, 0, 2}}));
+    EXPECT_EQ(Desc.LocalBounds, (RadientBounds{{0, 0, 0}, {1, 1, 2}}));
     IRadientMaterialAsset* pPaint = Desc.pPrimitives[0].pMaterial;
     IRadientMaterialAsset* pFlat  = Desc.pPrimitives[1].pMaterial;
     ASSERT_NE(pPaint, nullptr);
@@ -404,3 +482,55 @@ TEST_F(RadientOBJSceneAssetImporterTest, PropagatesResolverCancellation)
 }
 
 } // namespace
+
+
+TEST(RadientOBJSceneAssetImporterFilesystemTest, PreservesLiteralPercentEscapesInMaterialAndTextureFilenames)
+{
+    TempDirectory     Directory{"RadientOBJLiteralPaths"};
+    const std::string Root  = Directory.Get() + "/model.obj";
+    auto              Write = [&](const std::string& Name, const std::string& Data) {
+        std::ofstream File{Directory.Get() + "/" + Name, std::ios::binary};
+        File.write(Data.data(), static_cast<std::streamsize>(Data.size()));
+        EXPECT_TRUE(File.good());
+    };
+    Write("model.obj", std::string{"mtllib paint%20red.mtl\nusemtl Paint\n"} + Triangle);
+    Write("paint%20red.mtl", "newmtl Paint\nKd 1 0 0\nmap_Kd paint%20red.png\n");
+    // A decoded spelling exists too: choosing it must not silently change the material.
+    Write("paint red.mtl", "newmtl Paint\nKd 0 1 0\n");
+    Write("paint%20red.png", {reinterpret_cast<const char*>(WhitePng.data()), WhitePng.size()});
+    auto                                Resolver = CreateDefaultRadientAssetResolver();
+    auto                                Pool     = CreateThreadPool(ThreadPoolCreateInfo{0});
+    RadientAssetManagerImpl::CreateInfo CI;
+    CI.pThreadPool                                = Pool;
+    CI.Assets.pAssetResolver                      = Resolver;
+    auto                                 Manager  = RadientAssetManagerImpl::Create(CI);
+    auto                                 Services = Manager->CreateMeshImportServices();
+    RefCntAutoPtr<IRadientMaterialAsset> DefaultMaterial;
+    ASSERT_EQ(CreateStandardMaterialAsset(*Manager, {}, &DefaultMaterial), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientAssetData> Source;
+    ASSERT_EQ(OpenAsset(Resolver, {Root.c_str()}, &Source), RADIENT_STATUS_OK);
+    RadientSceneAssetImportContext Context;
+    Context.pSourceData         = Source;
+    Context.pAssetResolver      = Resolver;
+    Context.pAssetManager       = Manager;
+    Context.pMeshImportServices = Services;
+    Context.pDefaultMaterial    = DefaultMaterial;
+    RadientImport::ImportedDocument Document;
+    const auto                      Status = CreateRadientOBJSceneAssetImporter()->Import(Context, Document);
+    // Drain before fatal assertions, including when a broken importer queued
+    // geometry but returned the wrong material or texture selection.
+    while (Pool->GetQueueSize() != 0)
+        Pool->ProcessTask(0, false);
+    Pool->StopThreads();
+    ASSERT_EQ(Status, RADIENT_STATUS_OK);
+    ASSERT_EQ(Document.Textures.size(), 1u);
+    ASSERT_EQ(Document.Meshes.size(), 1u);
+    ASSERT_EQ(GetRadientAssetLoadStatus(Document.Meshes[0]), RADIENT_STATUS_OK);
+    ASSERT_EQ(GetRadientAssetLoadStatus(Document.Textures[0]), RADIENT_STATUS_OK);
+    EXPECT_STREQ(Document.Meshes[0]->GetDesc().pPrimitives[0].pMaterial->GetName(), "Paint");
+    const auto Color = GetMaterialParameter<RadientFloat4>(*Document.Meshes[0]->GetDesc().pPrimitives[0].pMaterial, RadientStandardMaterialDiffuseFactorName);
+    EXPECT_FLOAT_EQ(Color.x, 1.f);
+    EXPECT_FLOAT_EQ(Color.y, 0.f);
+    EXPECT_STREQ(Document.Textures[0]->GetReference().URI, "paint%20red.png");
+    Pool->StopThreads();
+}

@@ -78,9 +78,11 @@ PBR_Renderer::PSOKey::PSOKey(RenderPassType                         _Type,
     UserValue{_UserValue}
 {
     if (HasStaticShaderTextureIds)
+    {
         StaticShaderTextureIds = *_pStaticShaderTextureIds;
+    }
 
-    static_assert(PSO_FLAG_LAST == Uint64{1} << Uint64{43}, "Please handle the new flag below, if necessary");
+    static_assert(PSO_FLAG_LAST == Uint64{1} << Uint64{42}, "Please handle the new flag below, if necessary");
     static_assert(static_cast<size_t>(RenderPassType::Count) == 3, "Please handle the new render pass type below, if necessary");
     if (Type == RenderPassType::Shadow)
     {
@@ -102,12 +104,20 @@ PBR_Renderer::PSOKey::PSOKey(RenderPassType                         _Type,
     {
         static constexpr PSO_FLAGS OITLayersFlags =
             PSO_FLAG_USE_COLOR_MAP |
+            PSO_FLAG_USE_VERTEX_COLORS |
             PSO_FLAG_USE_TEXCOORD0 |
             PSO_FLAG_USE_TEXCOORD1 |
             PSO_FLAG_USE_JOINTS |
             PSO_FLAG_USE_MORPH_TARGETS |
             PSO_FLAG_USE_TEXTURE_ATLAS |
-            PSO_FLAG_ENABLE_TEXCOORD_TRANSFORM;
+            PSO_FLAG_ENABLE_TEXCOORD_TRANSFORM |
+            // These extensions precede the base-color texture attributes in the shared material buffer.
+            PSO_FLAG_ENABLE_SHEEN |
+            PSO_FLAG_ENABLE_SPECULAR |
+            PSO_FLAG_ENABLE_ANISOTROPY |
+            PSO_FLAG_ENABLE_IRIDESCENCE |
+            PSO_FLAG_ENABLE_TRANSMISSION |
+            PSO_FLAG_ENABLE_VOLUME;
         Flags &= OITLayersFlags;
 
         AlphaMode        = ALPHA_MODE_OPAQUE;
@@ -136,9 +146,12 @@ PBR_Renderer::PSOKey::PSOKey(RenderPassType                         _Type,
         DebugView = DebugViewType::None;
     }
 
-    Hash = ComputeHash(Type, Flags, AlphaMode, CullMode, static_cast<Uint32>(DebugView), static_cast<Uint32>(LoadingAnimation), UserValue, HasStaticShaderTextureIds);
-    if (HasStaticShaderTextureIds)
-        HashCombine(Hash, ComputeHashRaw(StaticShaderTextureIds.data(), StaticShaderTextureIds.size() * sizeof(StaticShaderTextureIds[0])));
+    const size_t NumIds = GetNumRelevantTextureIds();
+    Hash                = ComputeHash(Type, Flags, AlphaMode, CullMode, static_cast<Uint32>(DebugView), static_cast<Uint32>(LoadingAnimation), UserValue, NumIds != 0);
+    if (NumIds != 0)
+    {
+        HashCombine(Hash, ComputeHashRaw(StaticShaderTextureIds.data(), NumIds * sizeof(StaticShaderTextureIds[0])));
+    }
 }
 
 static const char* GetTextureAttribString(PBR_Renderer::TEXTURE_ATTRIB_ID Id)
@@ -243,14 +256,13 @@ std::string PBR_Renderer::GetPSOFlagsString(PSO_FLAGS Flags)
             case PSO_FLAG_COMPUTE_MOTION_VECTORS:    FlagsStr += "MOTION_VECTORS"; break;
             case PSO_FLAG_ENABLE_SHADOWS:            FlagsStr += "SHADOWS"; break;
             case PSO_FLAG_USE_MORPH_TARGETS:         FlagsStr += "MORPH_TARGETS"; break;
-            case PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE: FlagsStr += "TRANSMISSION_COMPOSITE"; break;
                 // clang-format on
 
             default:
                 FlagsStr += std::to_string(PlatformMisc::GetLSB(Flag));
         }
     }
-    static_assert(PSO_FLAG_LAST == 1ull << 43ull, "Please update the switch above to handle the new flag");
+    static_assert(PSO_FLAG_LAST == 1ull << 42ull, "Please update the switch above to handle the new flag");
 
     return FlagsStr;
 }
@@ -414,6 +426,12 @@ PBR_Renderer::PBR_Renderer(IRenderDevice*     pDevice,
     m_JointsBuffer{CI.pJointsBuffer},
     m_MorphTargetBuffer{CI.pMorphTargetBuffer}
 {
+    if (m_Settings.MaxActiveMorphTargetCount > MaxSupportedActiveMorphTargetCount)
+    {
+        LOG_ERROR_AND_THROW("Invalid PBR active morph target count ", m_Settings.MaxActiveMorphTargetCount,
+                            "; the maximum supported count is ", MaxSupportedActiveMorphTargetCount);
+    }
+
     const RenderDeviceInfo& DeviceInfo = m_Device.GetDeviceInfo();
     if (m_Settings.MaxActiveMorphTargetCount > 0 &&
         DeviceInfo.Type == RENDER_DEVICE_TYPE_GLES && DeviceInfo.APIVersion < Version{3, 1})
@@ -1228,23 +1246,6 @@ void PBR_Renderer::SetOITResources(IShaderResourceBinding* pSRB, const OITResour
     }
 }
 
-void PBR_Renderer::SetTransmissionSceneColor(IShaderResourceBinding* pSRB, ITextureView* pSceneColorSRV) const
-{
-    if (!m_Settings.EnableTransmission || pSceneColorSRV == nullptr)
-        return;
-
-    if (pSRB == nullptr)
-    {
-        UNEXPECTED("SRB must not be null");
-        return;
-    }
-
-    if (ShaderResourceVariableX Var{pSRB, SHADER_TYPE_PIXEL, "g_TransmissionSceneColor"})
-    {
-        Var.Set(pSceneColorSRV, SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
-    }
-}
-
 void PBR_Renderer::SetMaterialTexture(IShaderResourceBinding* pSRB, ITextureView* pTexSRV, TEXTURE_ATTRIB_ID TextureId) const
 {
     if (m_Settings.ShaderTexturesArrayMode == SHADER_TEXTURE_ARRAY_MODE_NONE)
@@ -1504,12 +1505,6 @@ void PBR_Renderer::CreateSignature()
         }
     };
 
-    if (m_Settings.EnableTransmission)
-    {
-        constexpr WebGPUResourceAttribs WGPUSceneColor{WEB_GPU_BINDING_TYPE_DEFAULT, RESOURCE_DIM_TEX_2D};
-        AddTextureAndSampler("g_TransmissionSceneColor", Sam_LinearClamp, "g_LinearClampSampler", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC, WGPUSceneColor);
-    }
-
     if (m_Settings.EnableIBL)
     {
         constexpr WebGPUResourceAttribs WGPUCubeMap{WEB_GPU_BINDING_TYPE_DEFAULT, RESOURCE_DIM_TEX_CUBE};
@@ -1522,6 +1517,11 @@ void PBR_Renderer::CreateSignature()
 
     if (m_Settings.EnableSheen)
         AddTextureAndSampler("g_PreintegratedSheen", Sam_LinearClamp, "g_LinearClampSampler", SHADER_RESOURCE_VARIABLE_TYPE_STATIC);
+
+    if (m_Settings.EnableTransmission)
+    {
+        AddTextureAndSampler("g_TransmissionBuffer", Sam_LinearClamp, "g_LinearClampSampler");
+    }
 
     if (m_Settings.EnableShadows)
     {
@@ -1717,7 +1717,7 @@ ShaderMacroHelper PBR_Renderer::DefineMacros(const PSOKey& Key) const
     Macros.Add("LOADING_ANIMATION_TRANSITIONING", static_cast<int>(LoadingAnimationMode::Transitioning));
     // clang-format on
 
-    static_assert(PSO_FLAG_LAST == PSO_FLAG_BIT(43), "Did you add new PSO Flag? You may need to handle it here.");
+    static_assert(PSO_FLAG_LAST == PSO_FLAG_BIT(42), "Did you add new PSO Flag? You may need to handle it here.");
 #define ADD_PSO_FLAG_MACRO(Flag) Macros.Add(#Flag, (PSOFlags & PSO_FLAG_##Flag) != PSO_FLAG_NONE)
     ADD_PSO_FLAG_MACRO(USE_COLOR_MAP);
     ADD_PSO_FLAG_MACRO(USE_NORMAL_MAP);
@@ -1752,7 +1752,6 @@ ShaderMacroHelper PBR_Renderer::DefineMacros(const PSOKey& Key) const
     ADD_PSO_FLAG_MACRO(ENABLE_IRIDESCENCE);
     ADD_PSO_FLAG_MACRO(ENABLE_TRANSMISSION);
     ADD_PSO_FLAG_MACRO(ENABLE_VOLUME);
-    ADD_PSO_FLAG_MACRO(ENABLE_TRANSMISSION_COMPOSITE);
     ADD_PSO_FLAG_MACRO(ENABLE_SPECULAR);
 
     ADD_PSO_FLAG_MACRO(USE_IBL);
@@ -1878,13 +1877,13 @@ void PBR_Renderer::GetVSInputStructAndLayout(PSO_FLAGS         PSOFlags,
     //struct VSInput
     //{
     //    float3 Pos     : ATTRIB0;
-    //    float3 Normal  : ATTRIB1;
+    //    float3 Normal  : ATTRIB1; // float2 when packed
     //    float2 UV0     : ATTRIB2;
     //    float2 UV1     : ATTRIB3;
-    //    float4 Joint0  : ATTRIB4;
+    //    float4 Joint0  : ATTRIB4; // uint4 when packed
     //    float4 Weight0 : ATTRIB5;
     //    float4 Color   : ATTRIB6; // May be float3
-    //    float3 Tangent : ATTRIB7;
+    //    float4 Tangent : ATTRIB7; // May be float3
     //};
     struct VSAttribInfo
     {
@@ -1893,23 +1892,30 @@ void PBR_Renderer::GetVSInputStructAndLayout(PSO_FLAGS         PSOFlags,
         const VALUE_TYPE  Type;
         const Uint32      NumComponents;
         const PSO_FLAGS   Flag;
+        const bool        IsNormalized = false;
     };
 
     InputLayout = m_Settings.InputLayout;
     InputLayout.ResolveAutoOffsetsAndStrides();
 
-    Uint32 NumColorComp = 4;
-    if (PSOFlags & PSO_FLAG_USE_VERTEX_COLORS)
+    Uint32 NumColorComp   = 4;
+    Uint32 NumTangentComp = 4;
+    if (PSOFlags & (PSO_FLAG_USE_VERTEX_COLORS | PSO_FLAG_USE_VERTEX_TANGENTS))
     {
         for (Uint32 i = 0; i < InputLayout.GetNumElements(); ++i)
         {
             const LayoutElement& Elem = InputLayout[i];
-            if (Elem.InputIndex == VERTEX_ATTRIB_ID_COLOR)
+            if (Elem.InputIndex == VERTEX_ATTRIB_ID_COLOR && (PSOFlags & PSO_FLAG_USE_VERTEX_COLORS))
             {
                 NumColorComp = Elem.NumComponents;
                 DEV_CHECK_ERR(NumColorComp == 3 || NumColorComp == 4, "Color attribute must have 3 or 4 components");
                 DEV_CHECK_ERR(!m_Settings.PackVertexColors || NumColorComp == 4, "Packed color attribute must have 4 components");
-                break;
+            }
+            else if (Elem.InputIndex == VERTEX_ATTRIB_ID_TANGENT && (PSOFlags & PSO_FLAG_USE_VERTEX_TANGENTS))
+            {
+                NumTangentComp = Elem.NumComponents;
+                DEV_CHECK_ERR(NumTangentComp == 3 || NumTangentComp == 4, "Tangent attribute must have 3 or 4 components");
+                DEV_CHECK_ERR(!m_Settings.PackVertexTangents || NumTangentComp == 4, "Packed tangent attribute must have 4 components");
             }
         }
     }
@@ -1918,20 +1924,26 @@ void PBR_Renderer::GetVSInputStructAndLayout(PSO_FLAGS         PSOFlags,
     constexpr VSAttribInfo VSPosAttribF3    {VERTEX_ATTRIB_ID_POSITION,  "Pos",     VT_FLOAT32, 3, PSO_FLAG_NONE}; // float3
     constexpr VSAttribInfo VSPosPack64Attrib{VERTEX_ATTRIB_ID_POSITION,  "Pos",     VT_UINT32,  2, PSO_FLAG_NONE}; // uint2
     constexpr VSAttribInfo VSNormAttribF3   {VERTEX_ATTRIB_ID_NORMAL,    "Normal",  VT_FLOAT32, 3, PSO_FLAG_USE_VERTEX_NORMALS}; // float3
-    constexpr VSAttribInfo VSNormPackAttrib {VERTEX_ATTRIB_ID_NORMAL,    "Normal",  VT_UINT32,  1, PSO_FLAG_USE_VERTEX_NORMALS}; // uint
+    constexpr VSAttribInfo VSNormPackAttrib {VERTEX_ATTRIB_ID_NORMAL,    "Normal",  VT_INT16,   2, PSO_FLAG_USE_VERTEX_NORMALS, true}; // float2 (octahedral SNORM16)
     constexpr VSAttribInfo VSTexCoord0Attrib{VERTEX_ATTRIB_ID_TEXCOORD0, "UV0",     VT_FLOAT32, 2, PSO_FLAG_USE_TEXCOORD0};
     constexpr VSAttribInfo VSTexCoord1Attrib{VERTEX_ATTRIB_ID_TEXCOORD1, "UV1",     VT_FLOAT32, 2, PSO_FLAG_USE_TEXCOORD1};
-    constexpr VSAttribInfo VSJointsAttrib   {VERTEX_ATTRIB_ID_JOINTS,    "Joint0",  VT_FLOAT32, 4, PSO_FLAG_USE_JOINTS};
-    constexpr VSAttribInfo VSWeightsAttrib  {VERTEX_ATTRIB_ID_WEIGHTS,   "Weight0", VT_FLOAT32, 4, PSO_FLAG_USE_JOINTS};
-    constexpr VSAttribInfo VSTangentAttrib  {VERTEX_ATTRIB_ID_TANGENT,   "Tangent", VT_FLOAT32, 3, PSO_FLAG_USE_VERTEX_TANGENTS};
+    constexpr VSAttribInfo VSJointsAttribF  {VERTEX_ATTRIB_ID_JOINTS,    "Joint0",  VT_FLOAT32, 4, PSO_FLAG_USE_JOINTS};
+    constexpr VSAttribInfo VSJointsPacked   {VERTEX_ATTRIB_ID_JOINTS,    "Joint0",  VT_UINT16,  4, PSO_FLAG_USE_JOINTS};
+    constexpr VSAttribInfo VSWeightsAttribF {VERTEX_ATTRIB_ID_WEIGHTS,   "Weight0", VT_FLOAT32, 4, PSO_FLAG_USE_JOINTS};
+    constexpr VSAttribInfo VSWeightsPacked  {VERTEX_ATTRIB_ID_WEIGHTS,   "Weight0", VT_UINT16,  4, PSO_FLAG_USE_JOINTS, true};
 
-    const     VSAttribInfo VSColorAttribF     {VERTEX_ATTRIB_ID_COLOR, "Color",  VT_FLOAT32, NumColorComp, PSO_FLAG_USE_VERTEX_COLORS}; // float3 or float4
-    constexpr VSAttribInfo VSColorPackedAttrib{VERTEX_ATTRIB_ID_COLOR, "Color",  VT_UINT8,   4,            PSO_FLAG_USE_VERTEX_COLORS}; // float4 (normalized uint8x4)
+    const     VSAttribInfo VSColorAttribF       {VERTEX_ATTRIB_ID_COLOR,   "Color",   VT_FLOAT32, NumColorComp,   PSO_FLAG_USE_VERTEX_COLORS};
+    constexpr VSAttribInfo VSColorPackedAttrib  {VERTEX_ATTRIB_ID_COLOR,   "Color",   VT_UINT8,   4,              PSO_FLAG_USE_VERTEX_COLORS, true};
+    const     VSAttribInfo VSTangentAttribF     {VERTEX_ATTRIB_ID_TANGENT, "Tangent", VT_FLOAT32, NumTangentComp, PSO_FLAG_USE_VERTEX_TANGENTS};
+    constexpr VSAttribInfo VSTangentPackedAttrib{VERTEX_ATTRIB_ID_TANGENT, "Tangent", VT_INT16,   4,              PSO_FLAG_USE_VERTEX_TANGENTS, true};
     // clang-format on
 
-    const VSAttribInfo& VSPosAttrib   = m_Settings.VertexPosPackMode == VERTEX_POS_PACK_MODE_64_BIT ? VSPosPack64Attrib : VSPosAttribF3;
-    const VSAttribInfo& VSNormAttrib  = m_Settings.PackVertexNormals ? VSNormPackAttrib : VSNormAttribF3;
-    const VSAttribInfo& VSColorAttrib = m_Settings.PackVertexColors ? VSColorPackedAttrib : VSColorAttribF;
+    const VSAttribInfo& VSPosAttrib     = m_Settings.VertexPosPackMode == VERTEX_POS_PACK_MODE_64_BIT ? VSPosPack64Attrib : VSPosAttribF3;
+    const VSAttribInfo& VSNormAttrib    = m_Settings.PackVertexNormals ? VSNormPackAttrib : VSNormAttribF3;
+    const VSAttribInfo& VSJointsAttrib  = m_Settings.PackVertexSkinningData ? VSJointsPacked : VSJointsAttribF;
+    const VSAttribInfo& VSWeightsAttrib = m_Settings.PackVertexSkinningData ? VSWeightsPacked : VSWeightsAttribF;
+    const VSAttribInfo& VSColorAttrib   = m_Settings.PackVertexColors ? VSColorPackedAttrib : VSColorAttribF;
+    const VSAttribInfo& VSTangentAttrib = m_Settings.PackVertexTangents ? VSTangentPackedAttrib : VSTangentAttribF;
 
     const std::array<VSAttribInfo, 8> VSAttribs =
         {
@@ -1964,26 +1976,19 @@ void PBR_Renderer::GetVSInputStructAndLayout(PSO_FLAGS         PSOFlags,
                         AttribFound = true;
                         DEV_CHECK_ERR(Elem.NumComponents == Attrib.NumComponents, "Input layout element '", Attrib.Name, "' (index ", Attrib.Index, ") has ", Elem.NumComponents, " components, but shader expects ", Attrib.NumComponents);
                         DEV_CHECK_ERR(Elem.ValueType == Attrib.Type, "Input layout element '", Attrib.Name, "' (index ", Attrib.Index, ") has value type ", GetValueTypeString(Elem.ValueType), ", but shader expects ", GetValueTypeString(Attrib.Type));
+                        if (Attrib.Type == VT_INT16 || Attrib.Type == VT_UINT8 || Attrib.Type == VT_UINT16)
+                        {
+                            DEV_CHECK_ERR(Elem.IsNormalized == Attrib.IsNormalized, "Incorrect normalization for packed attribute '", Attrib.Name, "'");
+                        }
                         break;
                     }
                 }
                 DEV_CHECK_ERR(AttribFound, "Input layout does not contain attribute '", Attrib.Name, "' (index ", Attrib.Index, ")");
             }
 #endif
-            switch (Attrib.Type)
-            {
-                case VT_FLOAT32:
-                    ss << "    float";
-                    break;
-                case VT_UINT32:
-                    ss << "     uint";
-                    break;
-                case VT_UINT8: // Must be normalized
-                    ss << "    float";
-                    break;
-                default:
-                    UNEXPECTED("Unexpected attribute type");
-            }
+            const bool FloatInput = Attrib.Type == VT_FLOAT32 || Attrib.IsNormalized;
+            VERIFY_EXPR(FloatInput || Attrib.Type == VT_UINT16 || Attrib.Type == VT_UINT32);
+            ss << (FloatInput ? "    float" : "     uint");
             if (Attrib.NumComponents > 1)
             {
                 ss << Attrib.NumComponents;
@@ -2033,7 +2038,7 @@ std::string PBR_Renderer::GetVSOutputStruct(PSO_FLAGS PSOFlags, bool UseVkPointS
     //     float3 Normal      : NORMAL;
     //     float2 UV0         : UV0;
     //     float2 UV1         : UV1;
-    //     float3 Tangent     : TANGENT;
+    //     float4 Tangent     : TANGENT;
     //     float4 PrevClipPos : PREV_CLIP_POS;
     // };
 
@@ -2060,7 +2065,7 @@ std::string PBR_Renderer::GetVSOutputStruct(PSO_FLAGS PSOFlags, bool UseVkPointS
     }
     if (PSOFlags & PSO_FLAG_USE_VERTEX_TANGENTS)
     {
-        ss << "    float3 Tangent  : TANGENT;" << std::endl;
+        ss << "    float4 Tangent  : TANGENT;" << std::endl;
     }
     if (PSOFlags & PSO_FLAG_COMPUTE_MOTION_VECTORS)
     {
@@ -2216,9 +2221,8 @@ void PBR_Renderer::CreatePSO(PsoHashMapType&             PsoHashMap,
         Macros.Add("USE_GL_POINT_SIZE", "1");
     }
 
-    const bool   IsTransmissionComposite = (PSOFlags & PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE) != PSO_FLAG_NONE;
-    const Uint32 OITLayerCount           = (Key.GetType() == RenderPassType::OITLayers) ||
-            (Key.GetType() == RenderPassType::Main && Key.GetAlphaMode() == ALPHA_MODE_BLEND && !IsTransmissionComposite) ?
+    const Uint32 OITLayerCount = (Key.GetType() == RenderPassType::OITLayers) ||
+            (Key.GetType() == RenderPassType::Main && Key.GetAlphaMode() == ALPHA_MODE_BLEND) ?
         m_Settings.OITLayerCount :
         0;
     Macros.Add("NUM_OIT_LAYERS", static_cast<int>(OITLayerCount));
@@ -2229,9 +2233,10 @@ void PBR_Renderer::CreatePSO(PsoHashMapType&             PsoHashMap,
         (AsyncCompile ? SHADER_COMPILE_FLAG_ASYNCHRONOUS : SHADER_COMPILE_FLAG_NONE) |
         (m_Settings.PackMatrixRowMajor ? SHADER_COMPILE_FLAG_PACK_MATRIX_ROW_MAJOR : SHADER_COMPILE_FLAG_NONE);
 
+    // User-defined flags customize the pixel shader through GetPSMainSource().
     RefCntAutoPtr<IShader>& pVS = m_VertexShaders[{
         RenderPassType::Main, // Vertex shaders are the same for all render passes
-        PSOFlags,
+        PSOFlags & ~PSO_FLAG_ALL_USER_DEFINED,
         ALPHA_MODE_OPAQUE,
         // Cull mode is irrelevant for the shader, but we need different keys when GL point size is used,
         // so we use the cull mode to differentiate between the two.
@@ -2350,11 +2355,6 @@ void PBR_Renderer::CreatePSO(PsoHashMapType&             PsoHashMap,
     else
     {
         RenderTargetBlendDesc& RT0 = PSOCreateInfo.GraphicsPipeline.BlendDesc.RenderTargets[0];
-        if (IsTransmissionComposite)
-        {
-            GraphicsPipeline.DepthStencilDesc.DepthWriteEnable = False;
-        }
-
         if (AlphaMode == ALPHA_MODE_OPAQUE ||
             AlphaMode == ALPHA_MODE_MASK)
         {
@@ -2466,7 +2466,7 @@ PBR_Renderer::PSO_FLAGS PBR_Renderer::GetEnabledPSOFlags(const CreateInfo& Setti
     if (!Settings.EnableIridescence)
         Flags &= ~PSO_FLAG_ALL_IRIDESCENCE;
     if (!Settings.EnableTransmission)
-        Flags &= ~(PSO_FLAG_ALL_TRANSMISSION | PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE);
+        Flags &= ~PSO_FLAG_ALL_TRANSMISSION;
     if (!Settings.EnableVolume)
         Flags &= ~PSO_FLAG_ALL_VOLUME;
     if (!Settings.EnableShadows)
@@ -2506,7 +2506,7 @@ IPipelineState* PBR_Renderer::GetPSO(PsoHashMapType&             PsoHashMap,
     if ((Flags & PSO_FLAG_ENABLE_IRIDESCENCE) == 0)
         Flags &= ~PSO_FLAG_ALL_IRIDESCENCE;
     if ((Flags & PSO_FLAG_ENABLE_TRANSMISSION) == 0)
-        Flags &= ~(PSO_FLAG_ALL_TRANSMISSION | PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE);
+        Flags &= ~PSO_FLAG_ALL_TRANSMISSION;
     if ((Flags & PSO_FLAG_ENABLE_VOLUME) == 0)
         Flags &= ~PSO_FLAG_ALL_VOLUME;
     if ((Flags & PSO_FLAG_ENABLE_SPECULAR) == 0)
@@ -2564,7 +2564,9 @@ void PBR_Renderer::CreateClearOITLayersPSO()
     }
 }
 
-// Attenuate the background using transmittance (Src * 0 + Dst * SrcA)
+// Attenuate only RGB. Transparent shading already accounts for background
+// transmittance when accumulating opacity. Use source color because source
+// alpha can produce zero on AMD OpenGL for attachments without alpha (RG8).
 static constexpr BlendStateDesc BS_OITAttenuation{
     False,                // AlphaToCoverageEnable
     False,                // IndependentBlendEnable
@@ -2573,10 +2575,10 @@ static constexpr BlendStateDesc BS_OITAttenuation{
         True,                   // BlendEnable
         False,                  // LogicOperationEnable
         BLEND_FACTOR_ZERO,      // SrcBlend
-        BLEND_FACTOR_SRC_ALPHA, // DestBlend
+        BLEND_FACTOR_SRC_COLOR, // DestBlend
         BLEND_OPERATION_ADD,    // BlendOp
         BLEND_FACTOR_ZERO,      // SrcBlendAlpha
-        BLEND_FACTOR_SRC_ALPHA, // DestBlendAlpha
+        BLEND_FACTOR_ONE,       // DestBlendAlpha
         BLEND_OPERATION_ADD,    // BlendOpAlpha
     },
 };
@@ -2669,7 +2671,9 @@ void PBR_Renderer::CreateClearOITLayersSRB(IBuffer* pFrameAttribs, IBuffer* OITL
     }
 
     m_ClearOITLayersPSO->CreateShaderResourceBinding(ppSRB, true);
-    VERIFY_EXPR(*ppSRB);
+    if (*ppSRB == nullptr)
+        return;
+
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_COMPUTE, "cbFrameAttribs"}.Set(pFrameAttribs);
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_COMPUTE, "g_rwOITLayers"}.Set(OITLayers->GetDefaultView(BUFFER_VIEW_UNORDERED_ACCESS));
 }
@@ -2683,7 +2687,9 @@ void PBR_Renderer::CreateRWOITLayersSRB(IBuffer* OITLayers, ITextureView* pDepth
     }
 
     m_RWOITLayersSignature->CreateShaderResourceBinding(ppSRB, true);
-    VERIFY_EXPR(*ppSRB);
+    if (*ppSRB == nullptr)
+        return;
+
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_PIXEL, "g_rwOITLayers"}.Set(OITLayers->GetDefaultView(BUFFER_VIEW_UNORDERED_ACCESS));
     if (m_Device.GetDeviceInfo().IsWebGPUDevice())
     {
@@ -2710,7 +2716,9 @@ void PBR_Renderer::CreateApplyOITAttenuationSRB(IBuffer*                 pFrameA
     }
 
     m_OITAttenuationSignature->CreateShaderResourceBinding(ppSRB, true);
-    VERIFY_EXPR(*ppSRB);
+    if (*ppSRB == nullptr)
+        return;
+
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_PIXEL, "cbFrameAttribs"}.Set(pFrameAttribs);
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_PIXEL, "g_OITLayers"}.Set(OITLayers->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE));
     ShaderResourceVariableX{*ppSRB, SHADER_TYPE_PIXEL, "g_OITTail"}.Set(OITTail->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE));
@@ -2992,14 +3000,28 @@ const char* PBR_Renderer::GetDebugViewTypeString(DebugViewType DebugView)
 
 PBR_Renderer::OITResources PBR_Renderer::CreateOITResources(IRenderDevice* pDevice, Uint32 Width, Uint32 Height, Uint32 LayerCount)
 {
-    VERIFY_EXPR(pDevice != nullptr && Width > 0 && Height > 0 && LayerCount > 0);
+    if (pDevice == nullptr || Width == 0 || Height == 0 || LayerCount == 0)
+    {
+        LOG_ERROR_MESSAGE("OIT resources require a render device, nonzero dimensions, and at least one layer");
+        return {};
+    }
+
+    // GetOITLayerDataOffset uses a 32-bit unsigned index into the layer buffer.
+    constexpr Uint64 MaxLayerEntries = Uint64{1} << 32;
+    const Uint64     PixelCount      = Uint64{Width} * Height;
+    if (PixelCount > MaxLayerEntries / LayerCount)
+    {
+        LOG_ERROR_MESSAGE("OIT layer buffer for ", Width, "x", Height, " pixels and ", LayerCount,
+                          " layers exceeds the shader's 32-bit index range");
+        return {};
+    }
 
     OITResources Resources;
 
     {
         BufferDesc BuffDesc;
         BuffDesc.Name              = "OIT Layers";
-        BuffDesc.Size              = Width * Height * LayerCount * sizeof(Uint32);
+        BuffDesc.Size              = PixelCount * LayerCount * sizeof(Uint32);
         BuffDesc.Mode              = BUFFER_MODE_STRUCTURED;
         BuffDesc.ElementByteStride = sizeof(Uint32);
         BuffDesc.BindFlags         = BIND_SHADER_RESOURCE | BIND_UNORDERED_ACCESS;

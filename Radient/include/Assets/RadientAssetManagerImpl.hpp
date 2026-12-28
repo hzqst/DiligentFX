@@ -37,14 +37,7 @@
 #include "ObjectBase.hpp"
 #include "RefCntAutoPtr.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4702) // unreachable code in Abseil templates
-#endif
-#include "absl/container/flat_hash_map.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
 
 #include <atomic>
 #include <cstddef>
@@ -114,8 +107,15 @@ public:
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateStandardMaterialDefinition(const RadientStandardMaterialDefinitionCreateInfo& DefinitionCI,
                                                                                IRadientMaterialDefinitionAsset**                  ppDefinition) override final;
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateMaterial(IRadientMaterialDefinitionAsset* pDefinition,
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateMaterial(const RadientMaterialCreateInfo& MaterialCI,
                                                              IRadientMaterialAsset**          ppMaterial) override final;
+
+    // Internal producers may initialize a material that is read-only to clients.
+    RADIENT_STATUS CreateMaterial(const RadientMaterialCreateInfo& MaterialCI,
+                                  IRadientMaterialAsset**          ppMaterial,
+                                  IRadientAssetDependency*         pDependency,
+                                  IRadientMaterialWriter**         ppInitialWriter = nullptr,
+                                  bool                             ReadOnly        = false);
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE LoadTexture(const RadientTextureLoadInfo& LoadInfo,
                                                           IRadientTextureAsset**        ppTexture) override final;
@@ -126,6 +126,8 @@ public:
                                                         IRadientSceneAsset**        ppScene) override final;
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE Stop(IDeviceContext* pContext) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE UpdateGPUResources(IDeviceContext* pContext) override final;
 
     // Creates the mesh services supplied to importer implementations. This
     // capability is not exposed by the public asset-manager interface.
@@ -150,9 +152,6 @@ public:
     // the texture.
     static ITextureView* GetTextureSRV(IRadientTextureAsset*  pTexture,
                                        RadientTextureViewType ViewType = RadientTextureViewType::Linear);
-
-    RADIENT_STATUS UpdateGPUResources(IRenderDevice*  pDevice,
-                                      IDeviceContext* pContext);
 
     GLTF::ResourceManager*          GetResourceManager() const;
     RadientTextureAssetManagerStats GetTextureManagerStats() const;

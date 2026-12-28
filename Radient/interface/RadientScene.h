@@ -124,6 +124,9 @@ struct RadientSceneRevisions
     /// Custom component data changed.
     RadientRevision CustomComponents DEFAULT_INITIALIZER(0);
 
+    /// Advances once per entity creation, subtree destruction, or reparenting.
+    RadientRevision Hierarchy DEFAULT_INITIALIZER(0);
+
 #if DILIGENT_CPP_INTERFACE
     constexpr bool operator==(const RadientSceneRevisions& Rhs) const
     {
@@ -132,7 +135,8 @@ struct RadientSceneRevisions
             Transforms == Rhs.Transforms &&
             Visibility == Rhs.Visibility &&
             Cameras == Rhs.Cameras &&
-            CustomComponents == Rhs.CustomComponents;
+            CustomComponents == Rhs.CustomComponents &&
+            Hierarchy == Rhs.Hierarchy;
     }
 
     constexpr bool operator!=(const RadientSceneRevisions& Rhs) const
@@ -298,16 +302,25 @@ struct RadientMorphComponent
 typedef struct RadientMorphComponent RadientMorphComponent;
 
 
+/// Render every primitive of the mesh.
+static DILIGENT_CONSTEXPR Uint32 RADIENT_ALL_PRIMITIVES = ~0u;
+
 /// Mesh renderer component.
 struct RadientMeshRendererComponent
 {
     /// Per-renderer visibility mask.
     Uint64 VisibilityMask DEFAULT_INITIALIZER(~0ull);
 
+    /// Zero-based index in the mesh asset, or RADIENT_ALL_PRIMITIVES to render
+    /// the entire mesh. An out-of-range index renders nothing. Material bindings
+    /// always use the original mesh primitive indices.
+    Uint32 PrimitiveIndex DEFAULT_INITIALIZER(RADIENT_ALL_PRIMITIVES);
+
 #if DILIGENT_CPP_INTERFACE
     constexpr bool operator==(const RadientMeshRendererComponent& Rhs) const
     {
-        return VisibilityMask == Rhs.VisibilityMask;
+        return VisibilityMask == Rhs.VisibilityMask &&
+            PrimitiveIndex == Rhs.PrimitiveIndex;
     }
 
     constexpr bool operator!=(const RadientMeshRendererComponent& Rhs) const
@@ -325,7 +338,7 @@ struct RadientMaterialBinding
     /// Primitive index in the mesh asset.
     Uint32 PrimitiveIndex DEFAULT_INITIALIZER(0);
 
-    /// Material asset.
+    /// Material to use for this entity. Null selects the mesh primitive's material.
     IRadientMaterialAsset* pMaterial DEFAULT_INITIALIZER(nullptr);
 
 #if DILIGENT_CPP_INTERFACE
@@ -347,7 +360,9 @@ typedef struct RadientMaterialBinding RadientMaterialBinding;
 /// Per-primitive material overrides.
 struct RadientMaterialBindingsComponent
 {
-    /// Material bindings. The scene stores a copy.
+    /// Material bindings. The scene stores a copy. Unlisted primitives use their
+    /// mesh material. The last entry for a primitive takes precedence. Indices
+    /// outside the current mesh's primitive range are ignored during rendering.
     const RadientMaterialBinding* pBindings DEFAULT_INITIALIZER(nullptr);
 
     /// Number of material bindings.
@@ -505,8 +520,8 @@ static DILIGENT_CONSTEXPR INTERFACE_ID IID_RadientScene =
 ///
 /// Scene access is externally synchronized, including access through any writer
 /// or animation destination that modifies this scene. Mutations, CommitChanges(),
-/// GetWorldMatrix(), GetEntityEffectiveVisibility(), and rendering the scene
-/// require exclusive access: they must not overlap other accesses to this scene.
+/// GetWorldMatrix(), ComputeWorldBounds(), GetEntityEffectiveVisibility(), and
+/// rendering require exclusive access and must not overlap other scene accesses.
 /// Read-only queries may run concurrently while the scene is otherwise unchanged.
 /// For animation, exclusive access spans the entire BeginUpdate()/EndUpdate() scope.
 ///
@@ -677,6 +692,20 @@ DILIGENT_BEGIN_INTERFACE(IRadientScene, IObject)
     /// Returns renderer-relevant scene revisions. Relevant revisions advance
     /// when the scene is edited, without waiting for CommitChanges().
     VIRTUAL const RadientSceneRevisions REF METHOD(GetSceneRevisions)(THIS) CONST PURE;
+
+    /// Computes the world-space axis-aligned bounds of Root and its descendants.
+    /// Includes entities with both mesh and mesh renderer components regardless
+    /// of visibility or visibility mask. Uses the selected primitive or the whole
+    /// mesh before morphing and skinning. An out-of-range index contributes nothing.
+    ///
+    /// Updates dirty world transforms as needed and requires exclusive scene access.
+    /// Ignores material, texture, and GPU resource status. Returns
+    /// RADIENT_STATUS_NOT_FOUND if Root is missing or no geometry contributes,
+    /// RADIENT_STATUS_PENDING if mesh geometry is still loading, or a failure
+    /// status on error. Bounds is reset to zero unless the result is RADIENT_STATUS_OK.
+    VIRTUAL RADIENT_STATUS METHOD(ComputeWorldBounds)(THIS_
+                                                      RadientEntityID   Root,
+                                                      RadientBounds REF Bounds) PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -699,6 +728,7 @@ DILIGENT_END_INTERFACE
 #    define IRadientScene_GetLocalTransform(This, ...)           CALL_IFACE_METHOD(RadientScene, GetLocalTransform,           This, __VA_ARGS__)
 #    define IRadientScene_GetWorldMatrix(This, ...)              CALL_IFACE_METHOD(RadientScene, GetWorldMatrix,              This, __VA_ARGS__)
 #    define IRadientScene_GetCachedWorldMatrix(This, ...)        CALL_IFACE_METHOD(RadientScene, GetCachedWorldMatrix,        This, __VA_ARGS__)
+#    define IRadientScene_ComputeWorldBounds(This, ...)          CALL_IFACE_METHOD(RadientScene, ComputeWorldBounds,          This, __VA_ARGS__)
 #    define IRadientScene_GetCamera(This, ...)                   CALL_IFACE_METHOD(RadientScene, GetCamera,                   This, __VA_ARGS__)
 #    define IRadientScene_GetMesh(This, ...)                     CALL_IFACE_METHOD(RadientScene, GetMesh,                     This, __VA_ARGS__)
 #    define IRadientScene_GetSkin(This, ...)                     CALL_IFACE_METHOD(RadientScene, GetSkin,                     This, __VA_ARGS__)

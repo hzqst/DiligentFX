@@ -29,7 +29,6 @@
 /// \file
 /// Defines Diligent::ScreenSpaceReflection class implementing screen-space reflection post-process effect.
 
-#include <vector>
 #include <unordered_map>
 #include <memory>
 
@@ -72,8 +71,20 @@ public:
         FEATURE_FLAG_PREVIOUS_FRAME = 1u << 0u,
 
         // When this flag is used, ray tracing step is executed at half resolution
-        FEATURE_FLAG_HALF_RESOLUTION = 1u << 1u
+        FEATURE_FLAG_HALF_RESOLUTION = 1u << 1u,
+
+        /// The normal buffer stores world-space normals encoded by EncodeOctahedralNormal in RG.
+        FEATURE_FLAG_OCTAHEDRAL_NORMALS = 1u << 2u
     };
+
+    /// Shared inputs to request from PostFXContext.
+    static constexpr PostFXContext::RESOURCE_FLAGS GetRequiredResources()
+    {
+        return PostFXContext::RESOURCE_BLUE_NOISE |
+            PostFXContext::RESOURCE_REPROJECTED_DEPTH |
+            PostFXContext::RESOURCE_PREVIOUS_DEPTH |
+            PostFXContext::RESOURCE_DEPTH_PYRAMID;
+    }
 
     /// Render attributes.
     struct RenderAttributes
@@ -126,6 +137,9 @@ public:
 
     ~ScreenSpaceReflection();
 
+    /// Drops bindings and shared intermediates when disabled. Prepare resources before using the effect again.
+    void ReleaseBindings();
+
     /// Prepares resources for the effect.
     void PrepareResources(IRenderDevice* pDevice, IDeviceContext* pDeviceContext, PostFXContext* pPostFXContext, FEATURE_FLAGS FeatureFlags);
 
@@ -139,7 +153,12 @@ public:
     ITextureView* GetSSRRadianceSRV() const;
 
 private:
-    using RenderTechnique  = PostFXRenderTechnique;
+    struct RenderTechnique : PostFXRenderTechnique
+    {
+        // Mip inputs belong to this technique's SRB and are resolved when it is created.
+        IShaderResourceVariable* pDepthMip = nullptr;
+    };
+
     using ResourceInternal = RefCntAutoPtr<IDeviceObject>;
 
     enum RENDER_TECH : Uint32
@@ -157,14 +176,11 @@ private:
     enum RESOURCE_IDENTIFIER : Uint32
     {
         RESOURCE_IDENTIFIER_INPUT_COLOR = 0,
-        RESOURCE_IDENTIFIER_INPUT_DEPTH,
         RESOURCE_IDENTIFIER_INPUT_NORMAL,
         RESOURCE_IDENTIFIER_INPUT_MATERIAL_PARAMETERS,
         RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS,
         RESOURCE_IDENTIFIER_INPUT_LAST = RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS,
         RESOURCE_IDENTIFIER_CONSTANT_BUFFER,
-        RESOURCE_IDENTIFIER_DEPTH_HIERARCHY,
-        RESOURCE_IDENTIFIER_DEPTH_HIERARCHY_INTERMEDIATE,
         RESOURCE_IDENTIFIER_DEPTH_STENCIL_MASK,
         RESOURCE_IDENTIFIER_DEPTH_STENCIL_MASK_HALF_RES,
         RESOURCE_IDENTIFIER_ROUGHNESS,
@@ -183,6 +199,7 @@ private:
 
     bool PrepareShadersAndPSO(const RenderAttributes& RenderAttribs);
 
+    void ReleaseShaderBindings();
     void UpdateConstantBuffer(const RenderAttributes& RenderAttribs, bool ResetTimer);
 
     void ComputeHierarchicalDepthBuffer(const RenderAttributes& RenderAttribs);
@@ -238,13 +255,14 @@ private:
 
     ResourceRegistry m_Resources{RESOURCE_IDENTIFIER_COUNT};
 
-    std::vector<RefCntAutoPtr<ITextureView>> m_HierarchicalDepthMipMapRTV;
-    std::vector<RefCntAutoPtr<ITextureView>> m_HierarchicalDepthMipMapSRV;
-    RefCntAutoPtr<ITextureView>              m_DepthStencilMaskDSVReadOnly;
-    RefCntAutoPtr<ITextureView>              m_DepthStencilMaskDSVReadOnlyHalfRes;
+    std::shared_ptr<PostFXMipChain> m_pDepthPyramid;
+    RefCntAutoPtr<ITextureView>     m_DepthStencilMaskDSVReadOnly;
+    RefCntAutoPtr<ITextureView>     m_DepthStencilMaskDSVReadOnlyHalfRes;
 
-    Uint32 m_BackBufferWidth  = 0;
-    Uint32 m_BackBufferHeight = 0;
+    UniqueIdentifier m_TextureCacheVersion  = 0;
+    UniqueIdentifier m_MipChainCacheVersion = 0;
+    Uint32           m_BackBufferWidth      = 0;
+    Uint32           m_BackBufferHeight     = 0;
 
     FEATURE_FLAGS m_FeatureFlags    = FEATURE_FLAG_NONE;
     bool          m_UseReverseDepth = false;

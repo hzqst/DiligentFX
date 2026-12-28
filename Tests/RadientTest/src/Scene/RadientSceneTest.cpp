@@ -33,6 +33,10 @@
 #include "RadientMaterials.h"
 #include "RadientStandardMaterialParameters.h"
 #include "Assets/RadientAssetManagerImpl.hpp"
+#include "Assets/RadientMaterialAssetManager.hpp"
+#include "Assets/RadientMaterialAssetImplBase.hpp"
+#include "Assets/RadientTextureAssetManager.hpp"
+#include "Core/RadientViewImpl.hpp"
 #include "Scene/RadientSceneImpl.hpp"
 #include "RadientTestAssetHelpers.hpp"
 #include "RadientAssetTestHelpers.hpp"
@@ -250,19 +254,54 @@ RefCntAutoPtr<IRadientRenderer> CreateTestRenderer(IRadientEngine& Engine)
     return pRenderer;
 }
 
-RefCntAutoPtr<IRadientRenderTarget> CreateTestRenderTarget(IRadientRenderer& Renderer)
+// Headless rendering exercises scene preparation without GPU resources.
+// Supply dimensions through a swap chain, as a real presentation target does.
+class HeadlessSwapChain final : public ObjectBase<ISwapChain>
 {
-    RadientRenderTargetDesc TargetDesc{};
-    TargetDesc.Name = "Radient test target";
-    TargetDesc.Size = {640, 480};
+public:
+    explicit HeadlessSwapChain(IReferenceCounters* pRefCounters) :
+        ObjectBase<ISwapChain>{pRefCounters}
+    {
+        m_Desc.Width  = 640;
+        m_Desc.Height = 480;
+    }
+
+    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_SwapChain, ObjectBase<ISwapChain>)
+
+    void DILIGENT_CALL_TYPE                 Present(Uint32) override {}
+    const SwapChainDesc& DILIGENT_CALL_TYPE GetDesc() const override { return m_Desc; }
+    void DILIGENT_CALL_TYPE                 Resize(Uint32 Width, Uint32 Height, SURFACE_TRANSFORM Transform) override
+    {
+        m_Desc.Width        = Width;
+        m_Desc.Height       = Height;
+        m_Desc.PreTransform = Transform;
+    }
+    void DILIGENT_CALL_TYPE          SetFullscreenMode(const DisplayModeAttribs&) override {}
+    void DILIGENT_CALL_TYPE          SetWindowedMode() override {}
+    void DILIGENT_CALL_TYPE          SetMaximumFrameLatency(Uint32) override {}
+    ITextureView* DILIGENT_CALL_TYPE GetCurrentBackBufferRTV() override { return nullptr; }
+    ITextureView* DILIGENT_CALL_TYPE GetDepthBufferDSV() override { return nullptr; }
+
+private:
+    SwapChainDesc m_Desc;
+};
+
+RefCntAutoPtr<IRadientRenderTarget> CreateTestRenderTarget(IRadientEngine& Engine)
+{
+    RefCntAutoPtr<ISwapChain> pSwapChain{MakeNewRCObj<HeadlessSwapChain>()()};
+    RadientRenderTargetDesc   TargetDesc{};
+    TargetDesc.Name       = "Radient test target";
+    TargetDesc.pSwapChain = pSwapChain;
 
     RefCntAutoPtr<IRadientRenderTarget> pTarget;
-    EXPECT_EQ(Renderer.CreateRenderTarget(TargetDesc, &pTarget), RADIENT_STATUS_OK);
+    EXPECT_EQ(Engine.CreateRenderTarget(TargetDesc, &pTarget), RADIENT_STATUS_OK);
     EXPECT_NE(pTarget, nullptr);
     if (pTarget != nullptr)
     {
         EXPECT_STREQ(pTarget->GetDesc().Name, TargetDesc.Name);
-        EXPECT_EQ(pTarget->GetDesc().Size, TargetDesc.Size);
+        RadientExtent2D Size;
+        pTarget->GetSize(Size);
+        EXPECT_EQ(Size, (RadientExtent2D{640, 480}));
     }
 
     return pTarget;
@@ -578,6 +617,254 @@ TEST(RadientSceneTest, GetMesh)
     EXPECT_EQ(Mesh.pMesh, nullptr);
 }
 
+TEST(RadientSceneTest, ComputeWorldBounds)
+{
+    auto pPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto pEngine  = CreateTestEngine(pPool);
+    auto pManager = GetTestAssetManager(*pEngine);
+    auto pScene   = CreateTestScene(*pEngine);
+    auto pWriter  = CreateTestSceneWriter(*pEngine, pScene);
+    auto pMesh    = CreateTestMesh(*pManager, nullptr);
+
+    RadientBounds Bounds{{1, 2, 3}, {4, 5, 6}};
+    EXPECT_EQ(pScene->ComputeWorldBounds(InvalidRadientEntityID, Bounds), RADIENT_STATUS_NOT_FOUND);
+    EXPECT_EQ(Bounds, RadientBounds{});
+
+    RadientEntityID   Parent, Root, Group, Child, Sibling;
+    RadientEntityDesc Desc;
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Parent), RADIENT_STATUS_OK);
+    Desc.Parent          = Parent;
+    Desc.Transform.Scale = {-2, 3, 1};
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Root), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Root, {pMesh}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_NOT_FOUND);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Root, {}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Bounds, RadientBounds{});
+    ASSERT_EQ(WaitForAssetLoad(pMesh, *pPool), RADIENT_STATUS_OK);
+
+    Desc.Transform          = {};
+    Desc.Transform.Position = {100, 0, 0};
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Sibling), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Sibling, {pMesh}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Sibling, {}), RADIENT_STATUS_OK);
+    Desc.Parent             = Root;
+    Desc.Transform.Position = {4, -1, 2};
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Group), RADIENT_STATUS_OK);
+    Desc.Parent    = Group;
+    Desc.Transform = {};
+    ASSERT_EQ(pWriter->CreateEntity(Desc, Child), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Child, {pMesh}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Child, {0}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+
+    // An edit above the requested root affects both instances and the off-path sibling.
+    RadientTransform Transform;
+    Transform.Position = {10, 0, 0};
+    ASSERT_EQ(pWriter->SetLocalTransform(Parent, Transform), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetEntityOwnVisibility(Group, False), RADIENT_STATUS_OK);
+    const auto Revisions = pScene->GetSceneRevisions();
+    ASSERT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{0, -3, 0}, {10, 3, 2}}));
+    EXPECT_EQ(pScene->GetSceneRevisions(), Revisions);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Child, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{0, -3, 2}, {2, 0, 2}}));
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    Bool Visible = True;
+    ASSERT_EQ(pScene->GetCachedEntityEffectiveVisibility(Child, Visible), RADIENT_STATUS_OK);
+    EXPECT_FALSE(Visible);
+    RadientMatrix4x4 Matrix;
+    ASSERT_EQ(pScene->GetCachedWorldMatrix(Sibling, Matrix), RADIENT_STATUS_OK);
+    EXPECT_EQ(Matrix.Data[12], 110.f);
+
+    // A dirty intermediate node must also update its otherwise clean descendants.
+    Transform.Position = {-2, 1, 0};
+    ASSERT_EQ(pWriter->SetLocalTransform(Group, Transform), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{8, 0, 0}, {14, 6, 0}}));
+    ASSERT_EQ(pWriter->SetParent(Group, Parent, False), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{8, 0, 0}, {10, 3, 0}}));
+
+    // Do not expose a partial result while another instance is loading.
+    auto pPending = CreateTestMesh(*pManager, nullptr, 1.f);
+    ASSERT_EQ(pWriter->SetMesh(Child, {pPending}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Parent, Bounds), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Bounds, RadientBounds{});
+    ASSERT_EQ(WaitForAssetLoad(pPending, *pPool), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Parent, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{8, 0, 0}, {111, 3, 0}}));
+
+    auto pFailed = CreateTestMesh(*pManager, nullptr, std::numeric_limits<float>::quiet_NaN());
+    ASSERT_EQ(WaitForAssetLoad(pFailed, *pPool), RADIENT_STATUS_INVALID_DATA);
+    ASSERT_EQ(pWriter->SetMesh(Child, {pFailed}), RADIENT_STATUS_OK);
+    Transform.Position = {20, 0, 0};
+    ASSERT_EQ(pWriter->SetLocalTransform(Parent, Transform), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Parent, Bounds), RADIENT_STATUS_INVALID_DATA);
+    EXPECT_EQ(Bounds, RadientBounds{});
+    ASSERT_EQ(pScene->ComputeWorldBounds(Root, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{18, 0, 0}, {20, 3, 0}}));
+    pPool->StopThreads();
+}
+
+TEST(RadientSceneTest, ComputeWorldBoundsIgnoresMaterialDependencies)
+{
+    auto pPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto pEngine  = CreateTestEngine(pPool);
+    auto pManager = GetTestAssetManager(*pEngine);
+    auto pScene   = CreateTestScene(*pEngine);
+    auto pWriter  = CreateTestSceneWriter(*pEngine, pScene);
+
+    auto pTexturePool = CreateThreadPool(ThreadPoolCreateInfo{0});
+
+    // Fail the queued texture load without throwing from the image decoder on WebAssembly.
+    RefCntAutoPtr<TestRadientAssetResolver> pResolver{MakeNewRCObj<TestRadientAssetResolver>()()};
+    pResolver->AddAsset("texture.png", "memory://assets/texture.png", {});
+    pResolver->SetOpenAssetStatus(RADIENT_STATUS_FAILED);
+    RadientTextureAssetManager::CreateInfo ManagerCI;
+    ManagerCI.pAssetResolver = pResolver;
+    auto pTextureManager     = RadientTextureAssetManager::Create(ManagerCI);
+
+    RadientTextureLoadInfoX LoadInfo;
+    LoadInfo.SetURI("texture.png");
+    RefCntAutoPtr<IRadientTextureAsset> pTexture;
+    ASSERT_EQ(pTextureManager->LoadTexture(*pTexturePool, LoadInfo, &pTexture), RADIENT_STATUS_PENDING);
+
+    RadientMaterialParameterDesc Parameter;
+    Parameter.Name            = "Texture";
+    Parameter.Type            = RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE;
+    Parameter.pDefaultTexture = pTexture;
+    RadientComputeMaterialDefinitionDesc DefinitionDesc;
+    DefinitionDesc.Name           = "Textured";
+    DefinitionDesc.pParameters    = &Parameter;
+    DefinitionDesc.ParameterCount = 1;
+    RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+    ASSERT_EQ(RadientMaterialAssetManager::CreateDefinition(DefinitionDesc, &pDefinition), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial), RADIENT_STATUS_OK);
+
+    class CountingMaterial final : public TestMaterialAssetWrapper
+    {
+    public:
+        using TestMaterialAssetWrapper::TestMaterialAssetWrapper;
+
+        void DILIGENT_CALL_TYPE QueryInterface(const INTERFACE_ID& IID, IObject** ppObject) override
+        {
+            if (IID == RadientMaterialDetail::IID_MaterialStorageProvider)
+                ++StorageQueries;
+            TestMaterialAssetWrapper::QueryInterface(IID, ppObject);
+        }
+
+        Uint32 StorageQueries = 0;
+    };
+
+    RefCntAutoPtr<CountingMaterial> pCountingMaterial{MakeNewRCObj<CountingMaterial>()(pMaterial)};
+    auto                            pMesh = CreateTestMesh(*pManager, pCountingMaterial);
+    while (pPool->GetQueueSize() != 0)
+        pPool->ProcessTask(0, false);
+
+    RadientEntityID Entity;
+    ASSERT_EQ(pWriter->CreateEntity({}, Entity), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Entity, {pMesh}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {}), RADIENT_STATUS_OK);
+
+    RadientBounds       Bounds;
+    const RadientBounds Expected{{0, 0, 0}, {1, 1, 0}};
+
+    // Confirm the pending material is actually queried by a mesh load status check.
+    pCountingMaterial->StorageQueries = 0;
+    ASSERT_EQ(GetRadientAssetLoadStatus(pMesh), RADIENT_STATUS_PENDING);
+    ASSERT_GT(pCountingMaterial->StorageQueries, 0u);
+    EXPECT_EQ(pMesh->GetDesc().PrimitiveCount, 0u);
+
+    pCountingMaterial->StorageQueries = 0;
+    EXPECT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, Expected);
+    EXPECT_EQ(pCountingMaterial->StorageQueries, 0u);
+
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {0, 0}), RADIENT_STATUS_OK);
+    pCountingMaterial->StorageQueries = 0;
+    EXPECT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, Expected);
+    EXPECT_EQ(pCountingMaterial->StorageQueries, 0u);
+
+    ASSERT_EQ(WaitForAssetLoad(pTexture, *pTexturePool), RADIENT_STATUS_FAILED);
+    ASSERT_EQ(GetRadientAssetLoadStatus(pMesh), RADIENT_STATUS_FAILED);
+    EXPECT_EQ(pMesh->GetDesc().PrimitiveCount, 0u);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, Expected);
+
+    // A texture that already failed at mesh creation must not prevent bounds publication.
+    auto pOtherMesh = CreateTestMesh(*pManager, pMaterial, 1.f);
+    ASSERT_EQ(WaitForAssetLoad(pOtherMesh, *pPool), RADIENT_STATUS_FAILED);
+    ASSERT_EQ(pWriter->SetMesh(Entity, {pOtherMesh}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{0, 0, 0}, {2, 1, 0}}));
+    pTexturePool->StopThreads();
+    pPool->StopThreads();
+}
+
+TEST(RadientSceneTest, ComputeWorldBoundsPrimitiveSelection)
+{
+    auto pPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto pEngine  = CreateTestEngine(pPool);
+    auto pManager = GetTestAssetManager(*pEngine);
+    auto pScene   = CreateTestScene(*pEngine);
+    auto pWriter  = CreateTestSceneWriter(*pEngine, pScene);
+
+    const RadientFloat3                  Positions[] = {{0, 0, 0}, {0, 0, 0}, {0, 0, 0}, {2, 1, 0}, {3, 1, 0}, {2, 4, 0}};
+    const RadientBounds                  Point{};
+    const RadientBounds                  Triangle{{2, 1, 0}, {3, 4, 0}};
+    const RadientMeshPrimitiveCreateInfo Primitives[] = {
+        {nullptr, 0, 3, nullptr, &Point},
+        {nullptr, 3, 3, nullptr, &Triangle}};
+    RadientVertexLayoutDescX Layout;
+    Layout.AddBuffer().AddAttribute("POSITION", RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32, 3);
+    const auto              pPositions = MakeTestDataBlob(Positions, sizeof(Positions));
+    IRadientDataBlob* const Buffers[]{pPositions};
+    RadientMeshCreateInfo   CI;
+    CI.VertexData.VertexLayout    = Layout;
+    CI.VertexData.ppVertexBuffers = Buffers;
+    CI.VertexData.VertexCount     = 6;
+    CI.pPrimitives                = Primitives;
+    CI.PrimitiveCount             = 2;
+    RefCntAutoPtr<IRadientMeshAsset> pMesh;
+    ASSERT_EQ(pManager->CreateMesh(CI, &pMesh), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(WaitForAssetLoad(pMesh, *pPool), RADIENT_STATUS_OK);
+
+    RadientEntityID Entity;
+    ASSERT_EQ(pWriter->CreateEntity({}, Entity), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetMesh(Entity, {pMesh}), RADIENT_STATUS_OK);
+    RadientBounds Bounds;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, (RadientBounds{{0, 0, 0}, {3, 4, 0}}));
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {0, 0}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, Point);
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {0, 1}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_EQ(Bounds, Triangle);
+
+    RadientTransform Transform;
+    Transform.Rotation = {0, 0, 0.70710678f, 0.70710678f};
+    ASSERT_EQ(pWriter->SetLocalTransform(Entity, Transform), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_OK);
+    EXPECT_NEAR(Bounds.Min.x, -4.f, 1e-5f);
+    EXPECT_NEAR(Bounds.Max.x, -1.f, 1e-5f);
+    EXPECT_NEAR(Bounds.Min.y, 2.f, 1e-5f);
+    EXPECT_NEAR(Bounds.Max.y, 3.f, 1e-5f);
+    Transform         = {};
+    Transform.Scale.x = std::numeric_limits<float>::max();
+    ASSERT_EQ(pWriter->SetLocalTransform(Entity, Transform), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_INVALID_DATA);
+    EXPECT_EQ(Bounds, RadientBounds{});
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {0, 2}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pScene->ComputeWorldBounds(Entity, Bounds), RADIENT_STATUS_NOT_FOUND);
+    EXPECT_EQ(Bounds, RadientBounds{});
+    pPool->StopThreads();
+}
+
 TEST(RadientSceneTest, GetMeshRenderer)
 {
     // Read back renderer settings before and after changes, without needing
@@ -609,6 +896,22 @@ TEST(RadientSceneTest, GetMeshRenderer)
     Renderer.VisibilityMask = 0;
     ASSERT_EQ(pScene->GetMeshRenderer(Entity, Renderer), RADIENT_STATUS_OK);
     EXPECT_EQ(Renderer, Expected);
+    EXPECT_EQ(Renderer.PrimitiveIndex, RADIENT_ALL_PRIMITIVES);
+
+    // Changing only the primitive advances the drawable revision once, even before a mesh is assigned.
+    RadientSceneRevisions ExpectedRevisions = Revisions;
+    for (Uint32 PrimitiveIndex : {0u, 3u, RADIENT_ALL_PRIMITIVES})
+    {
+        const RadientMeshRendererComponent Selected{Expected.VisibilityMask, PrimitiveIndex};
+        ASSERT_EQ(pWriter->SetMeshRenderer(Entity, Selected), RADIENT_STATUS_OK);
+        ++ExpectedRevisions.Drawables;
+        ASSERT_EQ(pScene->GetMeshRenderer(Entity, Renderer), RADIENT_STATUS_OK);
+        EXPECT_EQ(Renderer, Selected);
+        EXPECT_EQ(pScene->GetSceneRevisions(), ExpectedRevisions);
+        EXPECT_EQ(pWriter->SetMeshRenderer(Entity, Selected), RADIENT_STATUS_NO_CHANGE);
+        EXPECT_EQ(pScene->GetSceneRevisions(), ExpectedRevisions);
+    }
+
     ASSERT_EQ(pWriter->SetMeshRenderer(Entity, {0}), RADIENT_STATUS_OK);
     ASSERT_EQ(pScene->GetMeshRenderer(Entity, Renderer), RADIENT_STATUS_OK);
     EXPECT_EQ(Renderer.VisibilityMask, 0u);
@@ -1060,7 +1363,11 @@ TEST(RadientAssetManagerTest, MethodsFailAfterStop)
               RADIENT_STATUS_OK);
     ASSERT_NE(pSourceMaterialDefinition, nullptr);
 
+    // A CPU-only manager needs no context, but still rejects updates after shutdown.
+    EXPECT_EQ(pAssetManager->UpdateGPUResources(nullptr), RADIENT_STATUS_OK);
     EXPECT_EQ(pAssetManager->Stop(nullptr), RADIENT_STATUS_OK);
+    EXPECT_EQ(pAssetManager->UpdateGPUResources(nullptr), RADIENT_STATUS_INVALID_OPERATION);
+
     RefCntAutoPtr<IRadientMeshAsset>               pMesh;
     RefCntAutoPtr<IRadientMaterialDefinitionAsset> pMaterialDefinition;
     RefCntAutoPtr<IRadientMaterialAsset>           pMaterial;
@@ -1071,7 +1378,7 @@ TEST(RadientAssetManagerTest, MethodsFailAfterStop)
               RADIENT_STATUS_INVALID_OPERATION);
     EXPECT_EQ(pMaterialDefinition, nullptr);
 
-    EXPECT_EQ(pAssetManager->CreateMaterial(pSourceMaterialDefinition, pMaterial.GetAddressOfEmpty()),
+    EXPECT_EQ(pAssetManager->CreateMaterial({pSourceMaterialDefinition}, pMaterial.GetAddressOfEmpty()),
               RADIENT_STATUS_INVALID_OPERATION);
     EXPECT_EQ(pMaterial, nullptr);
 
@@ -1445,17 +1752,90 @@ TEST(RadientEngineTest, CreateRenderer)
     EXPECT_NE(pRenderer, nullptr);
 }
 
-TEST(RadientRendererTest, CreateRenderTarget)
+TEST(RadientEngineTest, PixelReadbackRequiresDevice)
 {
-    // Render targets should preserve name and size metadata after creation.
     RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
     ASSERT_NE(pEngine, nullptr);
 
-    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
-    ASSERT_NE(pRenderer, nullptr);
+    RefCntAutoPtr<IRadientPixelReadback> pReadback;
+    EXPECT_EQ(pEngine->CreatePixelReadback(&pReadback), RADIENT_STATUS_INVALID_OPERATION);
+    EXPECT_EQ(pReadback, nullptr);
+}
 
-    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pRenderer);
-    EXPECT_NE(pTarget, nullptr);
+TEST(RadientEngineTest, OITLayerCount)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+
+    RadientRendererDesc Desc{};
+    EXPECT_EQ(Desc.OITLayerCount, 0u);
+    const Uint32 ValidCounts[] = {0, 4, RADIENT_MAX_OIT_LAYER_COUNT};
+    for (Uint32 Count : ValidCounts)
+    {
+        SCOPED_TRACE(Count);
+        Desc.OITLayerCount = Count;
+        RefCntAutoPtr<IRadientRenderer> pRenderer;
+        ASSERT_EQ(pEngine->CreateRenderer(Desc, &pRenderer), RADIENT_STATUS_OK);
+        ASSERT_NE(pRenderer, nullptr);
+        EXPECT_EQ(pRenderer->GetDesc().OITLayerCount, Count);
+    }
+
+    Desc.OITLayerCount = RADIENT_MAX_OIT_LAYER_COUNT + 1;
+    RefCntAutoPtr<IRadientRenderer> pRenderer;
+    TestingEnvironment::ErrorScope  ExpectedError{"OIT layer count"};
+    EXPECT_EQ(pEngine->CreateRenderer(Desc, &pRenderer), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pRenderer, nullptr);
+}
+
+TEST(RadientEngineTest, ValidatesActiveMorphTargetLimit)
+{
+    // Accept the disabled/default/boundary configurations, but reject excessive
+    // limits before creating a renderer or sizing its per-primitive buffers.
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+
+    RadientRendererDesc RendererDesc{};
+    EXPECT_EQ(RendererDesc.MaxActiveMorphTargetCount, 4u);
+    const Uint32 ValidCounts[] = {0, RendererDesc.MaxActiveMorphTargetCount, RADIENT_MAX_ACTIVE_MORPH_TARGET_COUNT};
+    for (Uint32 Count : ValidCounts)
+    {
+        SCOPED_TRACE(Count);
+        RendererDesc.MaxActiveMorphTargetCount = Count;
+        RefCntAutoPtr<IRadientRenderer> pRenderer;
+        ASSERT_EQ(pEngine->CreateRenderer(RendererDesc, &pRenderer), RADIENT_STATUS_OK);
+        ASSERT_NE(pRenderer, nullptr);
+        EXPECT_EQ(pRenderer->GetDesc().MaxActiveMorphTargetCount, Count);
+    }
+
+    const Uint32 InvalidCounts[] = {RADIENT_MAX_ACTIVE_MORPH_TARGET_COUNT + 1, 1u << 27, (std::numeric_limits<Uint32>::max)()};
+    for (Uint32 Count : InvalidCounts)
+    {
+        SCOPED_TRACE(Count);
+        RendererDesc.MaxActiveMorphTargetCount = Count;
+        RefCntAutoPtr<IRadientRenderer> pRenderer;
+        TestingEnvironment::ErrorScope  ExpectedError{"active morph target count"};
+        EXPECT_EQ(pEngine->CreateRenderer(RendererDesc, &pRenderer), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pRenderer, nullptr);
+    }
+}
+
+TEST(RadientEngineTest, CreateRenderTarget)
+{
+    // The immutable target retains its name and follows the swap chain size.
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+
+    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pEngine);
+    ASSERT_NE(pTarget, nullptr);
+    pTarget->GetSwapChain()->Resize(320, 200);
+    RadientExtent2D Size;
+    pTarget->GetSize(Size);
+    EXPECT_EQ(Size, (RadientExtent2D{320, 200}));
+
+    RefCntAutoPtr<IRadientRenderTarget> pEmptyTarget;
+    ASSERT_EQ(pEngine->CreateRenderTarget({}, &pEmptyTarget), RADIENT_STATUS_OK);
+    pEmptyTarget->GetSize(Size);
+    EXPECT_EQ(Size, RadientExtent2D{});
 }
 
 TEST(RadientRendererTest, CreateView)
@@ -1471,7 +1851,7 @@ TEST(RadientRendererTest, CreateView)
     RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
     ASSERT_NE(pRenderer, nullptr);
 
-    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pRenderer);
+    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pEngine);
     ASSERT_NE(pTarget, nullptr);
 
     RefCntAutoPtr<IRadientView> pView = CreateTestView(*pRenderer, pScene, pTarget);
@@ -2201,6 +2581,574 @@ TEST(RadientRendererTest, RejectsInvalidDepthOfFieldSettings)
     }
 }
 
+TEST(RadientRendererTest, GridSettings)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+
+    RadientViewDesc  Desc{};
+    RadientGridDesc& Grid = Desc.Grid;
+    EXPECT_FALSE(Grid.Enabled);
+    EXPECT_EQ(Grid.Flags, RADIENT_GRID_FLAG_PLANE_XZ | RADIENT_GRID_FLAG_AXIS_X | RADIENT_GRID_FLAG_AXIS_Z);
+    EXPECT_EQ(Grid.MajorLineColor, (RadientFloat3{0.4f, 0.4f, 0.4f}));
+    EXPECT_EQ(Grid.MinorLineColor, (RadientFloat3{0.1f, 0.1f, 0.1f}));
+    EXPECT_EQ(Grid.LineWidth, 2.f);
+
+    Grid.Enabled        = True;
+    Grid.Flags          = RADIENT_GRID_FLAG_PLANE_XY | RADIENT_GRID_FLAG_AXIS_Y;
+    Grid.MajorLineColor = {1.f, 0.3f, 0.f};
+    Grid.MinorLineColor = {0.9f, 0.2f, 0.f};
+    Grid.LineWidth      = 1.5f;
+
+    RefCntAutoPtr<IRadientView> pView;
+    ASSERT_EQ(pRenderer->CreateView(Desc, &pView), RADIENT_STATUS_OK);
+    ASSERT_NE(pView, nullptr);
+    EXPECT_EQ(pView->GetDesc().Grid, Grid);
+    EXPECT_EQ(pView->SetGrid(Grid), RADIENT_STATUS_NO_CHANGE);
+
+    Grid.Enabled = False;
+    EXPECT_EQ(pView->SetGrid(Grid), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetDesc().Grid, Grid);
+    EXPECT_EQ(pView->SetGrid(Grid), RADIENT_STATUS_NO_CHANGE);
+
+    const auto ExpectInvalid = [&](const RadientGridDesc& Invalid) {
+        EXPECT_EQ(pView->SetGrid(Invalid), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pView->GetDesc().Grid, Grid);
+
+        RadientViewDesc InvalidDesc{};
+        InvalidDesc.Grid = Invalid;
+        RefCntAutoPtr<IRadientView> pOtherView;
+        EXPECT_EQ(pRenderer->CreateView(InvalidDesc, &pOtherView), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pOtherView, nullptr);
+    };
+
+    RadientGridDesc Invalid = Grid;
+    Invalid.Enabled         = True;
+    for (Uint32 Bit = Uint32{RADIENT_GRID_FLAG_LAST} << 1u; Bit != 0; Bit <<= 1u)
+    {
+        SCOPED_TRACE(::testing::Message() << "Unknown grid flag " << Bit);
+        Invalid.Flags = Grid.Flags | static_cast<RADIENT_GRID_FLAGS>(Bit);
+        ExpectInvalid(Invalid);
+    }
+    Invalid.Flags = Grid.Flags;
+
+    const Float32 Infinity = std::numeric_limits<Float32>::infinity();
+    const Float32 NaN      = std::numeric_limits<Float32>::quiet_NaN();
+
+    const auto ExpectInvalidFloat = [&](const char* Name, Float32& Component) {
+        SCOPED_TRACE(Name);
+        const Float32 Original = Component;
+        Component              = -1.f;
+        ExpectInvalid(Invalid);
+
+        for (Float32 Value : {Infinity, -Infinity, NaN})
+        {
+            SCOPED_TRACE(Value);
+            Component = Value;
+            ExpectInvalid(Invalid);
+
+            RadientGridDesc DisabledGrid = Invalid;
+            DisabledGrid.Enabled         = False;
+            ExpectInvalid(DisabledGrid);
+        }
+        Component = Original;
+    };
+
+    ExpectInvalidFloat("MajorLineColor.x", Invalid.MajorLineColor.x);
+    ExpectInvalidFloat("MajorLineColor.y", Invalid.MajorLineColor.y);
+    ExpectInvalidFloat("MajorLineColor.z", Invalid.MajorLineColor.z);
+    ExpectInvalidFloat("MinorLineColor.x", Invalid.MinorLineColor.x);
+    ExpectInvalidFloat("MinorLineColor.y", Invalid.MinorLineColor.y);
+    ExpectInvalidFloat("MinorLineColor.z", Invalid.MinorLineColor.z);
+    ExpectInvalidFloat("LineWidth", Invalid.LineWidth);
+
+    Invalid.LineWidth = 0.f;
+    ExpectInvalid(Invalid);
+
+    // A C initializer that omits the trailing Grid field supplies an all-zero grid.
+    const RadientGridDesc ZeroGrid{False, RADIENT_GRID_FLAG_NONE, {}, {}, 0.f};
+    const RadientGridDesc UnusedSettings{
+        False, static_cast<RADIENT_GRID_FLAGS>(1u << 31u), {-1.f, 0.f, 0.f}, {0.f, -2.f, 0.f}, -1.f};
+    for (const RadientGridDesc& DisabledGrid : {UnusedSettings, ZeroGrid})
+    {
+        RadientViewDesc DisabledDesc{};
+        DisabledDesc.Grid = DisabledGrid;
+        RefCntAutoPtr<IRadientView> pOtherView;
+        ASSERT_EQ(pRenderer->CreateView(DisabledDesc, &pOtherView), RADIENT_STATUS_OK);
+        ASSERT_NE(pOtherView, nullptr);
+        EXPECT_EQ(pOtherView->GetDesc().Grid, DisabledGrid);
+
+        EXPECT_EQ(pView->SetGrid(DisabledGrid), RADIENT_STATUS_OK);
+        EXPECT_EQ(pView->GetDesc().Grid, DisabledGrid);
+        EXPECT_EQ(pView->SetGrid(pView->GetDesc().Grid), RADIENT_STATUS_NO_CHANGE);
+
+        RadientGridDesc EnabledGrid = DisabledGrid;
+        EnabledGrid.Enabled         = True;
+        EXPECT_EQ(pView->SetGrid(EnabledGrid), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pView->GetDesc().Grid, DisabledGrid);
+    }
+}
+
+TEST(RadientRendererTest, SelectionOutlineSettings)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+
+    RadientViewDesc Desc{};
+    EXPECT_FALSE(Desc.SelectionOutline.Enabled);
+    Desc.SelectionOutline.Enabled = True;
+
+    RefCntAutoPtr<IRadientView> pView;
+    ASSERT_EQ(pRenderer->CreateView(Desc, &pView), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetDesc().SelectionOutline, Desc.SelectionOutline);
+    EXPECT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_NO_CHANGE);
+
+    // Zero width and alpha are valid ways to suppress a stroke.
+    Desc.SelectionOutline.Width           = 0.f;
+    Desc.SelectionOutline.OccludedColor.w = 0.f;
+    EXPECT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+
+    const auto ExpectInvalid = [&](const RadientSelectionOutlineDesc& Outline) {
+        EXPECT_EQ(pView->SetSelectionOutline(Outline), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pView->GetDesc().SelectionOutline, Desc.SelectionOutline);
+
+        RadientViewDesc InvalidDesc  = Desc;
+        InvalidDesc.SelectionOutline = Outline;
+        RefCntAutoPtr<IRadientView> pInvalidView;
+        EXPECT_EQ(pRenderer->CreateView(InvalidDesc, &pInvalidView), RADIENT_STATUS_INVALID_ARGUMENT);
+        EXPECT_EQ(pInvalidView, nullptr);
+    };
+
+    for (float Width : {-1.f, std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()})
+    {
+        RadientSelectionOutlineDesc Invalid = Desc.SelectionOutline;
+        Invalid.Width                       = Width;
+        ExpectInvalid(Invalid);
+    }
+
+    RadientSelectionOutlineDesc Invalid = Desc.SelectionOutline;
+    Invalid.Enabled                     = False;
+    Invalid.VisibleColor.x              = -1.f;
+    ExpectInvalid(Invalid);
+
+    Invalid                 = Desc.SelectionOutline;
+    Invalid.OccludedColor.y = std::numeric_limits<float>::quiet_NaN();
+    ExpectInvalid(Invalid);
+
+    Invalid                = Desc.SelectionOutline;
+    Invalid.VisibleColor.w = 1.01f;
+    ExpectInvalid(Invalid);
+}
+
+TEST(RadientRendererTest, SelectedEntities)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+    RefCntAutoPtr<IRadientScene> pScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pScene, nullptr);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = CreateTestSceneWriter(*pEngine, pScene);
+    ASSERT_NE(pWriter, nullptr);
+
+    RadientEntityID First   = InvalidRadientEntityID;
+    RadientEntityID Second  = InvalidRadientEntityID;
+    RadientEntityID Removed = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, First), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CreateEntity({}, Second), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CreateEntity({}, Removed), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(Removed), RADIENT_STATUS_OK);
+
+    RefCntAutoPtr<IRadientView> pView;
+    ASSERT_EQ(pRenderer->CreateView({}, &pView), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->SetSelectedEntities(&First, 1), RADIENT_STATUS_INVALID_ARGUMENT);
+    ASSERT_EQ(pView->SetScene(pScene), RADIENT_STATUS_OK);
+
+    RadientEntityID Entities[] = {Second, First, Second};
+    EXPECT_EQ(pView->SetSelectedEntities(Entities, 3), RADIENT_STATUS_OK);
+    Entities[0] = InvalidRadientEntityID;
+
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    RadientEntityID Selected[] = {InvalidRadientEntityID, InvalidRadientEntityID, InvalidRadientEntityID};
+    Uint32          NumWritten = 0;
+    EXPECT_EQ(pView->GetSelectedEntities(1, Selected, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 1u);
+    EXPECT_EQ(Selected[0], First);
+    EXPECT_EQ(Selected[1], InvalidRadientEntityID);
+
+    EXPECT_EQ(pView->GetSelectedEntities(3, Selected, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 2u);
+    EXPECT_EQ(Selected[0], First);
+    EXPECT_EQ(Selected[1], Second);
+    EXPECT_EQ(Selected[2], InvalidRadientEntityID);
+
+    EXPECT_EQ(pView->GetSelectedEntities(1, nullptr, NumWritten), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(NumWritten, 0u);
+    NumWritten = 2;
+    EXPECT_EQ(pView->GetSelectedEntities(0, nullptr, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 0u);
+
+    const RadientEntityID SameEntities[]    = {First, Second};
+    const RadientEntityID InvalidEntities[] = {First, InvalidRadientEntityID};
+    EXPECT_EQ(pView->SetSelectedEntities(SameEntities, 2), RADIENT_STATUS_NO_CHANGE);
+    EXPECT_EQ(pView->SetSelectedEntities(nullptr, 1), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pView->SetSelectedEntities(InvalidEntities, 2), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pView->SetSelectedEntities(&Removed, 1), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pView->SetScene(pScene), RADIENT_STATUS_NO_CHANGE);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    Selected[0] = InvalidRadientEntityID;
+    Selected[1] = InvalidRadientEntityID;
+    EXPECT_EQ(pView->GetSelectedEntities(2, Selected, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 2u);
+    EXPECT_EQ(Selected[0], First);
+    EXPECT_EQ(Selected[1], Second);
+
+    EXPECT_EQ(pView->SetSelectedEntities(nullptr, 0), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->SetSelectedEntities(nullptr, 0), RADIENT_STATUS_NO_CHANGE);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 0u);
+    EXPECT_EQ(pView->GetSelectedEntities(2, Selected, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 0u);
+    EXPECT_EQ(Selected[0], First);
+    EXPECT_EQ(Selected[1], Second);
+
+    ASSERT_EQ(pView->SetSelectedEntities(SameEntities, 2), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(Second), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    ASSERT_EQ(pView->GetSelectedEntities(3, Selected, NumWritten), RADIENT_STATUS_OK);
+    EXPECT_EQ(NumWritten, 2u);
+    EXPECT_EQ(Selected[0], First);
+    EXPECT_EQ(Selected[1], Second);
+
+    // Until resolution prunes a destroyed root, replacing or clearing it changes the selection.
+    EXPECT_EQ(pView->SetSelectedEntities(&First, 1), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(First), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->SetSelectedEntities(nullptr, 0), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->SetSelectedEntities(nullptr, 0), RADIENT_STATUS_NO_CHANGE);
+
+    RefCntAutoPtr<IRadientScene> pOtherScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pOtherScene, nullptr);
+    RadientEntityID NewRoot = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, NewRoot), RADIENT_STATUS_OK);
+    ASSERT_EQ(pView->SetSelectedEntities(&NewRoot, 1), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->SetScene(pOtherScene), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 0u);
+}
+
+TEST(RadientViewSelectionTest, RebuildsOnlyForSelectionAndHierarchyChanges)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    RefCntAutoPtr<IRadientScene>    pScene    = CreateTestScene(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+    ASSERT_NE(pScene, nullptr);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = CreateTestSceneWriter(*pEngine, pScene);
+    ASSERT_NE(pWriter, nullptr);
+
+    RadientViewDesc Desc;
+    Desc.pScene = pScene;
+    RefCntAutoPtr<IRadientView> pView;
+    ASSERT_EQ(pRenderer->CreateView(Desc, &pView), RADIENT_STATUS_OK);
+    RadientViewImpl& View = *pView.RawPtr<RadientViewImpl>();
+
+    const auto ExpectInactive = [&] {
+        const RadientViewImpl::ResolvedSelection Result = View.ResolveSelection();
+        EXPECT_EQ(Result.pEntities, nullptr);
+        EXPECT_FALSE(Result.Rebuilt);
+    };
+    const auto ExpectSelection = [&](const RadientViewImpl::SelectedEntitySet& Expected, bool Rebuilt = true) {
+        const RadientViewImpl::ResolvedSelection Result = View.ResolveSelection();
+        ASSERT_NE(Result.pEntities, nullptr);
+        EXPECT_EQ(*Result.pEntities, Expected);
+        EXPECT_EQ(Result.Rebuilt, Rebuilt);
+    };
+
+    RadientEntityID Root       = InvalidRadientEntityID;
+    RadientEntityID Child      = InvalidRadientEntityID;
+    RadientEntityID Grandchild = InvalidRadientEntityID;
+    RadientEntityID Outside    = InvalidRadientEntityID;
+    RadientEntityID Removed    = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, Root), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CreateEntity({}, Outside), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CreateEntity({}, Removed), RADIENT_STATUS_OK);
+    RadientEntityDesc ChildDesc;
+    ChildDesc.Parent = Root;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, Child), RADIENT_STATUS_OK);
+    ChildDesc.Parent = Child;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, Grandchild), RADIENT_STATUS_OK);
+
+    const RadientEntityID Initial[]  = {Child, Removed, Root};
+    const RadientEntityID Explicit[] = {Child, Root};
+    ExpectInactive();
+    ASSERT_EQ(pView->SetSelectedEntities(Initial, 3), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(Removed), RADIENT_STATUS_OK);
+    ExpectInactive();
+    Desc.SelectionOutline.Enabled = True;
+    Desc.SelectionOutline.Width   = 0.f;
+    ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+    ExpectInactive();
+    Desc.SelectionOutline.Width           = 4.f;
+    Desc.SelectionOutline.VisibleColor.w  = 0.f;
+    Desc.SelectionOutline.OccludedColor.w = 0.f;
+    ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+    ExpectInactive();
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 3u);
+    Desc.SelectionOutline.OccludedColor.w = 0.5f;
+    ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+    ExpectSelection({Root, Child, Grandchild});
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    ASSERT_EQ(pView->SetSelectedEntities(Explicit, 2), RADIENT_STATUS_NO_CHANGE);
+    ExpectSelection({Root, Child, Grandchild}, false);
+
+    RadientTransform Transform;
+    Transform.Position.x = 1.f;
+    ASSERT_EQ(pWriter->SetLocalTransform(Child, Transform), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetEntityOwnVisibility(Root, False), RADIENT_STATUS_OK);
+    ExpectSelection({Root, Child, Grandchild}, false);
+
+    ASSERT_EQ(pWriter->SetParent(Child, Outside, False), RADIENT_STATUS_OK);
+    ExpectSelection({Root, Child, Grandchild});
+    ASSERT_EQ(pView->SetSelectedEntities(&Root, 1), RADIENT_STATUS_OK);
+    ExpectSelection({Root});
+    ASSERT_EQ(pWriter->SetParent(Child, Root, False), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 1u);
+    ExpectSelection({Root, Child, Grandchild});
+    ASSERT_EQ(pWriter->SetParent(Child, Outside, False), RADIENT_STATUS_OK);
+    ExpectSelection({Root});
+    ASSERT_EQ(pWriter->SetParent(Child, Root, False), RADIENT_STATUS_OK);
+
+    ASSERT_EQ(pView->SetSelectedEntities(Explicit, 2), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(Child), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    ExpectSelection({Root});
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 1u);
+
+    RadientEntityID NewChild = InvalidRadientEntityID;
+    ChildDesc.Parent         = Root;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, NewChild), RADIENT_STATUS_OK);
+    ExpectSelection({Root, NewChild});
+    RadientEntityID Selected[2] = {};
+    Uint32          Written     = 0;
+    ASSERT_EQ(pView->GetSelectedEntities(2, Selected, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 1u);
+    EXPECT_EQ(Selected[0], Root);
+    Desc.SelectionOutline.Enabled = False;
+    ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+    ExpectInactive();
+    Desc.SelectionOutline.Enabled = True;
+    ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+    ExpectSelection({Root, NewChild}, false);
+
+    RadientEntityID LargeBranch = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, LargeBranch), RADIENT_STATUS_OK);
+    ChildDesc.Parent = LargeBranch;
+    std::vector<RadientEntityID> LargeBranchChildren;
+    LargeBranchChildren.reserve(1024);
+    for (Uint32 Index = 0; Index < 1024; ++Index)
+    {
+        RadientEntityID ExtraChild = InvalidRadientEntityID;
+        ASSERT_EQ(pWriter->CreateEntity(ChildDesc, ExtraChild), RADIENT_STATUS_OK);
+        LargeBranchChildren.push_back(ExtraChild);
+    }
+    RadientEntityID ModestBranch = InvalidRadientEntityID;
+    ChildDesc.Parent             = Root;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, ModestBranch), RADIENT_STATUS_OK);
+    ChildDesc.Parent = ModestBranch;
+    for (Uint32 Index = 0; Index < 1024; ++Index)
+    {
+        RadientEntityID ExtraChild = InvalidRadientEntityID;
+        ASSERT_EQ(pWriter->CreateEntity(ChildDesc, ExtraChild), RADIENT_STATUS_OK);
+    }
+    RadientEntityID ExtraRoot = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, ExtraRoot), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection LargeSelection = View.ResolveSelection();
+    ASSERT_NE(LargeSelection.pEntities, nullptr);
+    EXPECT_TRUE(LargeSelection.Rebuilt);
+    const size_t LargeCapacity = LargeSelection.pEntities->capacity();
+    ASSERT_GT(LargeCapacity, 1024u);
+
+    ASSERT_EQ(pWriter->SetParent(ModestBranch, Outside, False), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection ModestShrink = View.ResolveSelection();
+    ASSERT_NE(ModestShrink.pEntities, nullptr);
+    EXPECT_TRUE(ModestShrink.Rebuilt);
+    EXPECT_EQ(ModestShrink.pEntities->capacity(), LargeCapacity);
+    EXPECT_FALSE(ModestShrink.pEntities->contains(ModestBranch));
+
+    // After the hierarchy-only shrink, a fresh table would need less space.
+    // Adding one root at the same hierarchy revision should reuse the larger table.
+    const RadientViewImpl::SelectedEntitySet Fresh{ModestShrink.pEntities->begin(), ModestShrink.pEntities->end()};
+    ASSERT_LT(Fresh.capacity(), LargeCapacity);
+    const RadientEntityID Expanded[] = {Root, ExtraRoot};
+    ASSERT_EQ(pView->SetSelectedEntities(Expanded, 2), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection ExpandedSelection = View.ResolveSelection();
+    ASSERT_NE(ExpandedSelection.pEntities, nullptr);
+    EXPECT_TRUE(ExpandedSelection.Rebuilt);
+    EXPECT_TRUE(ExpandedSelection.pEntities->contains(ExtraRoot));
+    EXPECT_EQ(ExpandedSelection.pEntities->size(), Fresh.size() + 1);
+    EXPECT_EQ(ExpandedSelection.pEntities->capacity(), LargeCapacity);
+
+    ASSERT_EQ(pView->SetSelectedEntities(&Root, 1), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection ReducedSelection = View.ResolveSelection();
+    ASSERT_NE(ReducedSelection.pEntities, nullptr);
+    EXPECT_TRUE(ReducedSelection.Rebuilt);
+    EXPECT_EQ(*ReducedSelection.pEntities, Fresh);
+    EXPECT_EQ(ReducedSelection.pEntities->capacity(), LargeCapacity);
+
+    ASSERT_EQ(pWriter->SetParent(LargeBranch, Outside, False), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetParent(NewChild, Outside, False), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection AfterReparent = View.ResolveSelection();
+    ASSERT_NE(AfterReparent.pEntities, nullptr);
+    EXPECT_TRUE(AfterReparent.Rebuilt);
+    EXPECT_EQ(*AfterReparent.pEntities, (RadientViewImpl::SelectedEntitySet{Root}));
+    const size_t CompactCapacity = AfterReparent.pEntities->capacity();
+    EXPECT_LE(CompactCapacity, 8u);
+
+    ASSERT_EQ(pWriter->SetParent(ModestBranch, LargeBranch, False), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection AfterUnrelatedEdit = View.ResolveSelection();
+    ASSERT_NE(AfterUnrelatedEdit.pEntities, nullptr);
+    EXPECT_EQ(*AfterUnrelatedEdit.pEntities, (RadientViewImpl::SelectedEntitySet{Root}));
+    EXPECT_EQ(AfterUnrelatedEdit.pEntities->capacity(), CompactCapacity);
+
+    const auto ExpectInactiveReplacement = [&](const RadientSelectionOutlineDesc& InactiveOutline, bool ReplaceFirst) {
+        ASSERT_EQ(pView->SetSelectedEntities(&Outside, 1), RADIENT_STATUS_OK);
+        const RadientViewImpl::ResolvedSelection OutsideSelection = View.ResolveSelection();
+        ASSERT_NE(OutsideSelection.pEntities, nullptr);
+        const size_t OutsideCapacity = OutsideSelection.pEntities->capacity();
+        ASSERT_EQ(OutsideCapacity, LargeCapacity);
+
+        if (ReplaceFirst)
+        {
+            ASSERT_EQ(pView->SetSelectedEntities(&ModestBranch, 1), RADIENT_STATUS_OK);
+            ASSERT_EQ(pView->SetSelectionOutline(InactiveOutline), RADIENT_STATUS_OK);
+        }
+        else
+        {
+            ASSERT_EQ(pView->SetSelectionOutline(InactiveOutline), RADIENT_STATUS_OK);
+            ASSERT_EQ(pView->SetSelectedEntities(&ModestBranch, 1), RADIENT_STATUS_OK);
+        }
+        ExpectInactive();
+
+        // Rebuilding into the old table would retain its capacity for this replacement.
+        ASSERT_EQ(pView->SetSelectionOutline(Desc.SelectionOutline), RADIENT_STATUS_OK);
+        const RadientViewImpl::ResolvedSelection RestoredSelection = View.ResolveSelection();
+        ASSERT_NE(RestoredSelection.pEntities, nullptr);
+        EXPECT_TRUE(RestoredSelection.Rebuilt);
+        EXPECT_TRUE(RestoredSelection.pEntities->contains(ModestBranch));
+        EXPECT_EQ(RestoredSelection.pEntities->size(), 1025u);
+        EXPECT_LT(RestoredSelection.pEntities->capacity(), OutsideCapacity);
+    };
+
+    RadientSelectionOutlineDesc DisabledOutline = Desc.SelectionOutline;
+    DisabledOutline.Enabled                     = False;
+    ExpectInactiveReplacement(DisabledOutline, false);
+    ExpectInactiveReplacement(DisabledOutline, true);
+
+    RadientSelectionOutlineDesc ZeroWidthOutline = Desc.SelectionOutline;
+    ZeroWidthOutline.Width                       = 0.f;
+    ExpectInactiveReplacement(ZeroWidthOutline, true);
+
+    RadientSelectionOutlineDesc TransparentOutline = Desc.SelectionOutline;
+    TransparentOutline.VisibleColor.w              = 0.f;
+    TransparentOutline.OccludedColor.w             = 0.f;
+    ExpectInactiveReplacement(TransparentOutline, true);
+
+    ASSERT_EQ(pView->SetSelectedEntities(nullptr, 0), RADIENT_STATUS_OK);
+    ExpectInactive();
+    ASSERT_EQ(pView->SetSelectedEntities(&NewChild, 1), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection SmallSelection = View.ResolveSelection();
+    ASSERT_NE(SmallSelection.pEntities, nullptr);
+    EXPECT_EQ(*SmallSelection.pEntities, (RadientViewImpl::SelectedEntitySet{NewChild}));
+    EXPECT_LT(SmallSelection.pEntities->capacity(), LargeCapacity);
+
+    ASSERT_EQ(pWriter->DestroyEntity(NewChild), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 1u);
+    const RadientViewImpl::ResolvedSelection AllDead = View.ResolveSelection();
+    EXPECT_EQ(AllDead.pEntities, nullptr);
+    EXPECT_TRUE(AllDead.Rebuilt);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 0u);
+    RadientEntityID Unrelated = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, Unrelated), RADIENT_STATUS_OK);
+    ExpectInactive();
+    ASSERT_EQ(pView->SetSelectedEntities(&Unrelated, 1), RADIENT_STATUS_OK);
+    ExpectSelection({Unrelated});
+
+    // Destroying a branch can prune most explicit roots in one rebuild.
+    LargeBranchChildren.push_back(Unrelated);
+    LargeBranchChildren.push_back(ExtraRoot);
+    ASSERT_EQ(pView->SetSelectedEntities(LargeBranchChildren.data(), static_cast<Uint32>(LargeBranchChildren.size())), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->DestroyEntity(LargeBranch), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetSelectedEntityCount(), LargeBranchChildren.size());
+    ExpectSelection({ExtraRoot, Unrelated});
+    EXPECT_EQ(pView->GetSelectedEntityCount(), 2u);
+    ASSERT_EQ(pView->GetSelectedEntities(2, Selected, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 2u);
+    EXPECT_EQ(Selected[0], ExtraRoot);
+    EXPECT_EQ(Selected[1], Unrelated);
+    ExpectSelection({ExtraRoot, Unrelated}, false);
+}
+
+TEST(RadientViewSelectionTest, IsolatesViewsAndInvalidatesOnSceneSwitch)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    RefCntAutoPtr<IRadientScene>    pScene    = CreateTestScene(*pEngine);
+    RefCntAutoPtr<IRadientScene>    pOther    = CreateTestScene(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+    ASSERT_NE(pScene, nullptr);
+    ASSERT_NE(pOther, nullptr);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter      = CreateTestSceneWriter(*pEngine, pScene);
+    RefCntAutoPtr<IRadientSceneWriter> pOtherWriter = CreateTestSceneWriter(*pEngine, pOther);
+    ASSERT_NE(pWriter, nullptr);
+    ASSERT_NE(pOtherWriter, nullptr);
+
+    RadientEntityID Root      = InvalidRadientEntityID;
+    RadientEntityID Child     = InvalidRadientEntityID;
+    RadientEntityID OtherRoot = InvalidRadientEntityID;
+    RadientEntityID OtherNode = InvalidRadientEntityID;
+    ASSERT_EQ(pWriter->CreateEntity({}, Root), RADIENT_STATUS_OK);
+    RadientEntityDesc ChildDesc;
+    ChildDesc.Parent = Root;
+    ASSERT_EQ(pWriter->CreateEntity(ChildDesc, Child), RADIENT_STATUS_OK);
+    ASSERT_EQ(pOtherWriter->CreateEntity({}, OtherRoot), RADIENT_STATUS_OK);
+    ASSERT_EQ(pOtherWriter->CreateEntity({}, OtherNode), RADIENT_STATUS_OK);
+    ASSERT_EQ(Root, OtherRoot);
+    ASSERT_EQ(Child, OtherNode);
+    ASSERT_EQ(pScene->GetSceneRevisions().Hierarchy, pOther->GetSceneRevisions().Hierarchy);
+
+    RadientViewDesc Desc;
+    Desc.pScene                   = pScene;
+    Desc.SelectionOutline.Enabled = True;
+    RefCntAutoPtr<IRadientView> pFirstView;
+    RefCntAutoPtr<IRadientView> pSecondView;
+    ASSERT_EQ(pRenderer->CreateView(Desc, &pFirstView), RADIENT_STATUS_OK);
+    ASSERT_EQ(pRenderer->CreateView(Desc, &pSecondView), RADIENT_STATUS_OK);
+    ASSERT_EQ(pFirstView->SetSelectedEntities(&Root, 1), RADIENT_STATUS_OK);
+    ASSERT_EQ(pSecondView->SetSelectedEntities(&Child, 1), RADIENT_STATUS_OK);
+    RadientViewImpl& FirstView  = *pFirstView.RawPtr<RadientViewImpl>();
+    RadientViewImpl& SecondView = *pSecondView.RawPtr<RadientViewImpl>();
+
+    const RadientViewImpl::ResolvedSelection First  = FirstView.ResolveSelection();
+    const RadientViewImpl::ResolvedSelection Second = SecondView.ResolveSelection();
+    ASSERT_NE(First.pEntities, nullptr);
+    ASSERT_NE(Second.pEntities, nullptr);
+    EXPECT_EQ(*First.pEntities, (RadientViewImpl::SelectedEntitySet{Root, Child}));
+    EXPECT_EQ(*Second.pEntities, (RadientViewImpl::SelectedEntitySet{Child}));
+
+    ASSERT_EQ(pFirstView->SetScene(pOther), RADIENT_STATUS_OK);
+    EXPECT_EQ(FirstView.ResolveSelection().pEntities, nullptr);
+    ASSERT_EQ(pFirstView->SetSelectedEntities(&OtherRoot, 1), RADIENT_STATUS_OK);
+    const RadientViewImpl::ResolvedSelection Switched = FirstView.ResolveSelection();
+    ASSERT_NE(Switched.pEntities, nullptr);
+    EXPECT_TRUE(Switched.Rebuilt);
+    EXPECT_EQ(*Switched.pEntities, (RadientViewImpl::SelectedEntitySet{OtherRoot}));
+    EXPECT_FALSE(SecondView.ResolveSelection().Rebuilt);
+}
+
 TEST(RadientRendererTest, RenderHeadlessScene)
 {
     // Builds a minimal material, mesh, scene, renderer, and target to verify
@@ -2229,7 +3177,7 @@ TEST(RadientRendererTest, RenderHeadlessScene)
     RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
     ASSERT_NE(pRenderer, nullptr);
 
-    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pRenderer);
+    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pEngine);
     ASSERT_NE(pTarget, nullptr);
 
     RefCntAutoPtr<IRadientView> pView = CreateTestView(*pRenderer, pScene, pTarget);
@@ -2248,6 +3196,98 @@ TEST(RadientRendererTest, RenderHeadlessScene)
     EXPECT_EQ(pRenderer->Render(RenderAttribs), RADIENT_STATUS_OK);
     RenderAttribs.pView = pSecondView;
     EXPECT_EQ(pRenderer->Render(RenderAttribs), RADIENT_STATUS_OK);
+    EXPECT_EQ(pRenderer->EndFrame(), RADIENT_STATUS_OK);
+}
+
+// Rebinding the scene does not transfer a view's ownership. Reject the view
+// before rendering while keeping both renderers usable for their own views.
+TEST(RadientRendererTest, RejectsViewsCreatedByAnotherRenderer)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientScene> pFirstScene  = CreateTestScene(*pEngine);
+    RefCntAutoPtr<IRadientScene> pSecondScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pFirstScene, nullptr);
+    ASSERT_NE(pSecondScene, nullptr);
+    RefCntAutoPtr<IRadientScene> pOtherRendererScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pOtherRendererScene, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pFirstRenderer  = CreateTestRenderer(*pEngine);
+    RefCntAutoPtr<IRadientRenderer> pSecondRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pFirstRenderer, nullptr);
+    ASSERT_NE(pSecondRenderer, nullptr);
+    // Renderers can share a target, but each view belongs to its creating renderer.
+    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pEngine);
+    ASSERT_NE(pTarget, nullptr);
+    RefCntAutoPtr<IRadientView> pFirstView  = CreateTestView(*pFirstRenderer, pFirstScene, pTarget);
+    RefCntAutoPtr<IRadientView> pSecondView = CreateTestView(*pSecondRenderer, pOtherRendererScene, pTarget);
+    ASSERT_NE(pFirstView, nullptr);
+    ASSERT_NE(pSecondView, nullptr);
+
+    // Ownership is established at creation, before the first render call.
+    ASSERT_EQ(pSecondRenderer->BeginFrame({}), RADIENT_STATUS_OK);
+    {
+        TestingEnvironment::ErrorScope ExpectedError{"created by a different renderer"};
+        EXPECT_EQ(pSecondRenderer->Render({pFirstView}), RADIENT_STATUS_INVALID_ARGUMENT);
+    }
+    EXPECT_EQ(pFirstView->GetDesc().pScene, pFirstScene);
+    EXPECT_EQ(pSecondRenderer->EndFrame(), RADIENT_STATUS_OK);
+
+    ASSERT_EQ(pFirstRenderer->BeginFrame({}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pFirstRenderer->Render({pFirstView}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pFirstRenderer->EndFrame(), RADIENT_STATUS_OK);
+
+    ASSERT_EQ(pFirstView->SetScene(pSecondScene), RADIENT_STATUS_OK);
+    ASSERT_EQ(pSecondRenderer->BeginFrame({}), RADIENT_STATUS_OK);
+    {
+        TestingEnvironment::ErrorScope ExpectedError{"created by a different renderer"};
+        EXPECT_EQ(pSecondRenderer->Render({pFirstView}), RADIENT_STATUS_INVALID_ARGUMENT);
+    }
+    EXPECT_EQ(pFirstView->GetDesc().pScene, pSecondScene);
+    EXPECT_EQ(pSecondRenderer->Render({pSecondView}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pSecondRenderer->EndFrame(), RADIENT_STATUS_OK);
+
+    // The original renderer can still render its view after the scene change.
+    ASSERT_EQ(pFirstRenderer->BeginFrame({}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pFirstRenderer->Render({pFirstView}), RADIENT_STATUS_OK);
+    EXPECT_EQ(pFirstRenderer->EndFrame(), RADIENT_STATUS_OK);
+}
+
+// A view can outlive its creator without retaining it, but a replacement
+// renderer must create its own view instead of adopting the surviving one.
+TEST(RadientRendererTest, RejectsViewAfterItsRendererIsDestroyed)
+{
+    RefCntAutoPtr<IRadientEngine> pEngine = CreateTestEngine();
+    ASSERT_NE(pEngine, nullptr);
+    RefCntAutoPtr<IRadientScene> pScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pScene, nullptr);
+    RefCntAutoPtr<IRadientRenderer> pRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+    RefCntAutoPtr<IRadientRenderTarget> pTarget = CreateTestRenderTarget(*pEngine);
+    ASSERT_NE(pTarget, nullptr);
+    RefCntAutoPtr<IRadientView> pView = CreateTestView(*pRenderer, pScene, pTarget);
+    ASSERT_NE(pView, nullptr);
+
+    RefCntWeakPtr<IRadientRenderer> WeakRenderer{pRenderer.RawPtr()};
+    pRenderer.Release();
+    EXPECT_EQ(WeakRenderer.Lock(), nullptr);
+
+    RefCntAutoPtr<IRadientScene> pReplacementScene = CreateTestScene(*pEngine);
+    ASSERT_NE(pReplacementScene, nullptr);
+    ASSERT_EQ(pView->SetScene(pReplacementScene), RADIENT_STATUS_OK);
+    EXPECT_EQ(pView->GetDesc().pScene, pReplacementScene);
+    pRenderer = CreateTestRenderer(*pEngine);
+    ASSERT_NE(pRenderer, nullptr);
+    RefCntAutoPtr<IRadientRenderTarget> pReplacementTarget = CreateTestRenderTarget(*pEngine);
+    ASSERT_NE(pReplacementTarget, nullptr);
+    RefCntAutoPtr<IRadientView> pReplacementView = CreateTestView(*pRenderer, pReplacementScene, pReplacementTarget);
+    ASSERT_NE(pReplacementView, nullptr);
+
+    ASSERT_EQ(pRenderer->BeginFrame({}), RADIENT_STATUS_OK);
+    {
+        TestingEnvironment::ErrorScope ExpectedError{"created by a different renderer"};
+        EXPECT_EQ(pRenderer->Render({pView}), RADIENT_STATUS_INVALID_ARGUMENT);
+    }
+    EXPECT_EQ(pRenderer->Render({pReplacementView}), RADIENT_STATUS_OK);
     EXPECT_EQ(pRenderer->EndFrame(), RADIENT_STATUS_OK);
 }
 

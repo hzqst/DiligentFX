@@ -26,7 +26,7 @@
 
 #pragma once
 
-#include "Assets/RadientMaterialChangeTracker.hpp"
+#include "Assets/RadientMaterialAssetFactory.hpp"
 #include "RadientMaterials.h"
 
 #include "RefCntAutoPtr.hpp"
@@ -103,9 +103,11 @@ class MaterialStorage final
 public:
     MaterialStorage(IRadientMaterialDefinitionAsset* pDefinition,
                     RadientHandle                    DefinitionHandle,
-                    const MaterialAssetIdentity&     Identity);
+                    const MaterialAssetCreateInfo&   CI);
 
     ~MaterialStorage();
+
+    bool IsReadOnly() const noexcept { return m_ReadOnly; }
 
     // clang-format off
     MaterialStorage           (const MaterialStorage&) = delete;
@@ -122,13 +124,13 @@ public:
     // through ReadAccess so they describe the same state as the packed values.
     const MaterialChangeVersions& GetChangeVersions() const noexcept;
 
-    RADIENT_STATUS GetParameter(RadientMaterialParameterHandle Handle,
-                                void*                          pData,
-                                Uint32                         DataSize) const;
+    RADIENT_STATUS GetParameter(const RadientMaterialParameterHandle& Handle,
+                                void*                                 pData,
+                                Uint32                                DataSize) const;
 
-    RADIENT_STATUS GetTexture(RadientMaterialParameterHandle Handle,
-                              Uint32                         ArrayIndex,
-                              IRadientTextureAsset**         ppTexture) const;
+    RADIENT_STATUS GetTexture(const RadientMaterialParameterHandle& Handle,
+                              Uint32                                ArrayIndex,
+                              IRadientTextureAsset**                ppTexture) const;
 
     RADIENT_STATUS           GetLoadStatus() const noexcept;
     RADIENT_STATUS           GetGPUResourceStatus() const noexcept;
@@ -199,23 +201,24 @@ public:
 private:
     friend class MaterialParameterChanges;
 
-    bool IsValidHandle(RadientMaterialParameterHandle Handle) const noexcept;
+    bool IsValidHandle(const RadientMaterialParameterHandle& Handle) const noexcept;
     bool IsInitializationFinished() const noexcept { return m_InitializationFinished.load(std::memory_order_acquire); }
     void FinishInitialization() const noexcept;
     void PublishChange(MATERIAL_CHANGE_FLAGS Flags,
                        MATERIAL_CHANGE_FLAGS SurfaceFlags = MATERIAL_CHANGE_FLAG_NONE) noexcept;
 
-    struct TextureState;
+    struct DependencyState;
 
     RefCntAutoPtr<IRadientMaterialDefinitionAsset> m_pDefinition;
     const RadientHandle                            m_DefinitionHandle;
     const MaterialAssetIdentity                    m_Identity;
+    const bool                                     m_ReadOnly;
     PackedMaterialData                             m_Data;
     MaterialChangeVersions                         m_ChangeVersions;
     Uint64                                         m_SurfaceShaderDataVersion = 1;
     mutable std::mutex                             m_DataMutex;
     mutable std::atomic<bool>                      m_InitializationFinished{false};
-    std::unique_ptr<TextureState>                  m_pTextureState;
+    std::unique_ptr<DependencyState>               m_pDependencyState;
 };
 
 MaterialStorage*       TryGetMaterialStorage(IRadientAsset* pAsset) noexcept;

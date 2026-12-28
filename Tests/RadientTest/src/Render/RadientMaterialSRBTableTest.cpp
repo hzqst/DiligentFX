@@ -143,6 +143,7 @@ TEST(RadientMaterialSRBTableTest, ReusesEntryForSameLogicalSlots)
     EXPECT_TRUE(Second);
     EXPECT_EQ(Table.GetSize(), 1u);
     EXPECT_EQ(First.GetSRB(), nullptr);
+    EXPECT_EQ(First.GetPreparationStatus(), RADIENT_STATUS_PENDING);
 }
 
 TEST(RadientMaterialSRBTableTest, ConcurrentAcquireReusesEntry)
@@ -169,7 +170,7 @@ TEST(RadientMaterialSRBTableTest, ConcurrentAcquireReusesEntry)
     }
 
     while (ReadyCount.load(std::memory_order_acquire) != RequestCount)
-        std::this_thread::yield();
+        Testing::TestingEnvironment::YieldExecution();
     StartSignal.Trigger(true);
 
     for (std::thread& Thread : Threads)
@@ -235,6 +236,7 @@ TEST(RadientMaterialSRBTableTest, MaterializesAndRefreshesEntryInPlace)
     ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTestSRV, CreateSRB), RADIENT_STATUS_OK);
     RefCntAutoPtr<IShaderResourceBinding> pFirstSRB{Lease.GetSRB()};
     ASSERT_NE(pFirstSRB, nullptr);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_OK);
     IShaderResourceVariable* const pFirstPrimitiveAttribsVar = Lease.GetPrimitiveAttribsVariable();
     ASSERT_NE(pFirstPrimitiveAttribsVar, nullptr);
     EXPECT_EQ(pFirstPrimitiveAttribsVar,
@@ -265,6 +267,108 @@ TEST(RadientMaterialSRBTableTest, MaterializesAndRefreshesEntryInPlace)
     EXPECT_EQ(Lease.GetMaterialBufferGeneration(), 40u);
 }
 
+TEST(RadientMaterialSRBTableTest, PreparesNewEntriesWithoutVersionChanges)
+{
+    RadientMaterialSRBTable Table;
+    Uint32                  ResolveCount = 0;
+    Uint32                  CreateCount  = 0;
+
+    const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+        [&ResolveCount](const RadientMaterialTextureSRBSlot& Binding) {
+            ++ResolveCount;
+            return ResolveTestSRV(Binding);
+        };
+    const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+        [&CreateCount](ITextureView* const*, Uint32) {
+            ++CreateCount;
+            return MakeTestSRB();
+        };
+
+    ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    const TestMaterialSRBRecipe   Recipe{1};
+    const RadientMaterialSRBLease First = Recipe.Acquire(Table);
+    ASSERT_TRUE(First);
+    ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    ASSERT_NE(First.GetSRB(), nullptr);
+    EXPECT_EQ(ResolveCount, 1u);
+    EXPECT_EQ(CreateCount, 1u);
+
+    const RadientMaterialSRBLease Reacquired = Recipe.Acquire(Table);
+    EXPECT_EQ(Reacquired.GetSRB(), First.GetSRB());
+    EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(ResolveCount, 1u);
+    EXPECT_EQ(CreateCount, 1u);
+
+    const RadientMaterialSRBLease Added = TestMaterialSRBRecipe{2}.Acquire(Table);
+    ASSERT_TRUE(Added);
+    EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(Added.GetPreparationStatus(), RADIENT_STATUS_OK);
+    EXPECT_NE(Added.GetSRB(), nullptr);
+    EXPECT_EQ(ResolveCount, 2u);
+    EXPECT_EQ(CreateCount, 2u);
+    EXPECT_EQ(Table.GetSize(), 2u);
+
+    EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(ResolveCount, 2u);
+    EXPECT_EQ(CreateCount, 2u);
+}
+
+TEST(RadientMaterialSRBTableTest, PreservesEntriesAcquiredDuringPreparation)
+{
+    const bool AcquireDuringResolveValues[] = {true, false};
+    for (const bool AcquireDuringResolve : AcquireDuringResolveValues)
+    {
+        SCOPED_TRACE(AcquireDuringResolve);
+
+        RadientMaterialSRBTable       Table;
+        const RadientMaterialSRBLease First = TestMaterialSRBRecipe{1}.Acquire(Table);
+        ASSERT_TRUE(First);
+        ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTestSRV,
+                                [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
+                  RADIENT_STATUS_OK);
+
+        const RadientMaterialSRBLease Second = TestMaterialSRBRecipe{2}.Acquire(Table);
+        RadientMaterialSRBLease       CallbackLease;
+        Uint32                        ResolveCount = 0;
+        Uint32                        CreateCount  = 0;
+
+        // Acquiring on this thread also verifies that neither callback runs
+        // while the table's acquisition mutex is held.
+        const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+            [&](const RadientMaterialTextureSRBSlot& Binding) {
+                ++ResolveCount;
+                if (AcquireDuringResolve && !CallbackLease)
+                {
+                    CallbackLease = TestMaterialSRBRecipe{3}.Acquire(Table);
+                }
+                return ResolveTestSRV(Binding);
+            };
+        const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+            [&](ITextureView* const*, Uint32) {
+                ++CreateCount;
+                if (!AcquireDuringResolve && !CallbackLease)
+                {
+                    CallbackLease = TestMaterialSRBRecipe{3}.Acquire(Table);
+                }
+                return MakeTestSRB();
+            };
+
+        ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+        ASSERT_TRUE(CallbackLease);
+        EXPECT_EQ(Second.GetPreparationStatus(), RADIENT_STATUS_OK);
+        EXPECT_NE(Second.GetSRB(), nullptr);
+
+        EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+        EXPECT_EQ(CallbackLease.GetPreparationStatus(), RADIENT_STATUS_OK);
+        EXPECT_NE(CallbackLease.GetSRB(), nullptr);
+        EXPECT_EQ(CallbackLease.GetMaterialBufferVersion(), 1u);
+        EXPECT_EQ(CallbackLease.GetMaterialBufferGeneration(), 10u);
+        EXPECT_EQ(ResolveCount, 2u);
+        EXPECT_EQ(CreateCount, 2u);
+        EXPECT_EQ(Table.GetSize(), 3u);
+    }
+}
+
 TEST(RadientMaterialSRBTableTest, ReportsSRBCreationFailure)
 {
     RadientMaterialSRBTable       Table;
@@ -281,6 +385,14 @@ TEST(RadientMaterialSRBTableTest, ReportsSRBCreationFailure)
                   }),
               RADIENT_STATUS_FAILED);
     EXPECT_EQ(Lease.GetSRB(), nullptr);
+
+    // Allocation failure belongs to the shared renderer, so this entry retries
+    // even though the texture and buffer versions have not changed.
+    EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTestSRV,
+                            [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
+              RADIENT_STATUS_OK);
+    EXPECT_NE(Lease.GetSRB(), nullptr);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_OK);
 }
 
 TEST(RadientMaterialSRBTableTest, MaterialBufferRefreshKeepsPreviousSRBUntilReplacementIsReady)
@@ -308,6 +420,7 @@ TEST(RadientMaterialSRBTableTest, MaterialBufferRefreshKeepsPreviousSRBUntilRepl
                   },
                   [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
               RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_PENDING);
     EXPECT_EQ(Lease.GetSRB(), pPreviousSRB);
     EXPECT_EQ(Lease.GetPrimitiveAttribsVariable(), pPreviousPrimitiveAttribsVar);
     EXPECT_EQ(Lease.GetMaterialAttribsVariable(), pPreviousMaterialAttribsVar);
@@ -318,6 +431,7 @@ TEST(RadientMaterialSRBTableTest, MaterialBufferRefreshKeepsPreviousSRBUntilRepl
                             [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
               RADIENT_STATUS_OK);
     EXPECT_NE(Lease.GetSRB(), pPreviousSRB);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_OK);
     EXPECT_EQ(Lease.GetMaterialBufferVersion(), 1u);
     EXPECT_EQ(Lease.GetMaterialBufferGeneration(), 20u);
 }
@@ -346,11 +460,13 @@ TEST(RadientMaterialSRBTableTest, RetriesPendingTextureResolution)
         };
 
     EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_PENDING);
     EXPECT_EQ(Lease.GetSRB(), nullptr);
     EXPECT_EQ(CreateCount, 0u);
 
     TextureStatus = RADIENT_STATUS_OK;
     EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_OK);
     EXPECT_NE(Lease.GetSRB(), nullptr);
     EXPECT_EQ(CreateCount, 1u);
 }
@@ -407,7 +523,9 @@ TEST(RadientMaterialSRBTableTest, UnresolvedEntryDoesNotBlockReadyEntry)
                 return MakeTestSRB();
             };
 
-        EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), UnresolvedStatus);
+        const RADIENT_STATUS ExpectedTableStatus =
+            UnresolvedStatus == RADIENT_STATUS_PENDING ? RADIENT_STATUS_PENDING : RADIENT_STATUS_OK;
+        EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), ExpectedTableStatus);
         EXPECT_EQ(ResolveCallCount, EntryCount);
         EXPECT_LT(FirstUnresolvedCall, FirstResolvedCall);
         EXPECT_EQ(CreateCount, EntryCount / 2);
@@ -416,8 +534,150 @@ TEST(RadientMaterialSRBTableTest, UnresolvedEntryDoesNotBlockReadyEntry)
         {
             EXPECT_EQ(Leases[EntryIndex].GetSRB() != nullptr,
                       EntryResolved[EntryIndex]);
+            EXPECT_EQ(Leases[EntryIndex].GetPreparationStatus(),
+                      EntryResolved[EntryIndex] ? RADIENT_STATUS_OK : UnresolvedStatus);
         }
     }
+}
+
+TEST(RadientMaterialSRBTableTest, TextureFailureIsTerminalAcrossPreparationVersions)
+{
+    const RADIENT_STATUS FailureStatuses[] = {
+        RADIENT_STATUS_NOT_FOUND,
+        RADIENT_STATUS_FAILED,
+        RADIENT_STATUS_INVALID_OPERATION,
+    };
+
+    for (const RADIENT_STATUS FailureStatus : FailureStatuses)
+    {
+        SCOPED_TRACE(static_cast<Int32>(FailureStatus));
+
+        RadientMaterialSRBTable       Table;
+        const TestMaterialSRBRecipe   Recipe{1};
+        const RadientMaterialSRBLease Lease = Recipe.Acquire(Table);
+        ASSERT_TRUE(Lease);
+
+        RADIENT_STATUS                                               TextureStatus = FailureStatus;
+        Uint32                                                       ResolveCount  = 0;
+        Uint32                                                       CreateCount   = 0;
+        const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+            [&](const RadientMaterialTextureSRBSlot& Binding) {
+                ++ResolveCount;
+                return TextureStatus == RADIENT_STATUS_OK ?
+                    ResolveTestSRV(Binding) :
+                    RadientMaterialTextureSRVResolveResult{TextureStatus, nullptr};
+            };
+        const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+            [&CreateCount](ITextureView* const*, Uint32) {
+                ++CreateCount;
+                return MakeTestSRB();
+            };
+
+        EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+        EXPECT_EQ(Lease.GetPreparationStatus(), FailureStatus);
+        EXPECT_EQ(Lease.GetSRB(), nullptr);
+        EXPECT_EQ(ResolveCount, 1u);
+        EXPECT_EQ(CreateCount, 0u);
+
+        // Reacquiring the same immutable recipe must retain its terminal result.
+        const RadientMaterialSRBLease Reacquired = Recipe.Acquire(Table);
+        EXPECT_EQ(Table.GetSize(), 1u);
+        EXPECT_EQ(Reacquired.GetPreparationStatus(), FailureStatus);
+        TextureStatus = RADIENT_STATUS_OK;
+        EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+        EXPECT_EQ(Table.Prepare(2, 2, 20, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+        EXPECT_EQ(Lease.GetPreparationStatus(), FailureStatus);
+        EXPECT_EQ(Reacquired.GetPreparationStatus(), FailureStatus);
+        EXPECT_EQ(Lease.GetSRB(), nullptr);
+        EXPECT_EQ(ResolveCount, 1u);
+        EXPECT_EQ(CreateCount, 0u);
+    }
+}
+
+TEST(RadientMaterialSRBTableTest, TextureRefreshFailurePreservesSuccessfulSnapshot)
+{
+    RadientMaterialSRBTable       Table;
+    const RadientMaterialSRBLease Lease = TestMaterialSRBRecipe{1}.Acquire(Table);
+    ASSERT_TRUE(Lease);
+
+    ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTestSRV,
+                            [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
+              RADIENT_STATUS_OK);
+    RefCntAutoPtr<IShaderResourceBinding> pPreviousSRB{Lease.GetSRB()};
+    IShaderResourceVariable* const        pPreviousPrimitiveAttribsVar = Lease.GetPrimitiveAttribsVariable();
+    IShaderResourceVariable* const        pPreviousMaterialAttribsVar  = Lease.GetMaterialAttribsVariable();
+    ASSERT_NE(pPreviousSRB, nullptr);
+
+    Uint32                                                       ResolveCount = 0;
+    Uint32                                                       CreateCount  = 0;
+    const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+        [&ResolveCount](const RadientMaterialTextureSRBSlot&) {
+            ++ResolveCount;
+            return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_NOT_FOUND, nullptr};
+        };
+    const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+        [&CreateCount](ITextureView* const*, Uint32) {
+            ++CreateCount;
+            return MakeTestSRB();
+        };
+
+    EXPECT_EQ(Table.Prepare(2, 2, 20, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(Table.Prepare(3, 3, 30, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_NOT_FOUND);
+    EXPECT_EQ(Lease.GetSRB(), pPreviousSRB);
+    EXPECT_EQ(Lease.GetPrimitiveAttribsVariable(), pPreviousPrimitiveAttribsVar);
+    EXPECT_EQ(Lease.GetMaterialAttribsVariable(), pPreviousMaterialAttribsVar);
+    EXPECT_EQ(Lease.GetMaterialBufferVersion(), 1u);
+    EXPECT_EQ(Lease.GetMaterialBufferGeneration(), 10u);
+    EXPECT_EQ(ResolveCount, 1u);
+    EXPECT_EQ(CreateCount, 0u);
+}
+
+TEST(RadientMaterialSRBTableTest, FailedEntryDoesNotMaskPendingOrReadyEntries)
+{
+    RadientMaterialSRBTable       Table;
+    const RadientMaterialSRBLease FailedLease        = TestMaterialSRBRecipe{1}.Acquire(Table);
+    const RadientMaterialSRBLease PendingLease       = TestMaterialSRBRecipe{2}.Acquire(Table);
+    const RadientMaterialSRBLease ReadyLease         = TestMaterialSRBRecipe{3}.Acquire(Table);
+    Uint32                        FailedResolveCount = 0;
+    Uint32                        CreateCount        = 0;
+    bool                          PendingReady       = false;
+
+    const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+        [&](const RadientMaterialTextureSRBSlot& Binding) {
+            if (Binding.BindingIdentity.StandaloneResourceId == 1)
+            {
+                ++FailedResolveCount;
+                return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_NOT_FOUND, nullptr};
+            }
+            if (Binding.BindingIdentity.StandaloneResourceId == 2 && !PendingReady)
+            {
+                return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_PENDING, nullptr};
+            }
+            return ResolveTestSRV(Binding);
+        };
+    const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+        [&CreateCount](ITextureView* const*, Uint32) {
+            ++CreateCount;
+            return MakeTestSRB();
+        };
+
+    EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(FailedLease.GetPreparationStatus(), RADIENT_STATUS_NOT_FOUND);
+    EXPECT_EQ(PendingLease.GetPreparationStatus(), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(ReadyLease.GetPreparationStatus(), RADIENT_STATUS_OK);
+    EXPECT_EQ(FailedLease.GetSRB(), nullptr);
+    EXPECT_EQ(PendingLease.GetSRB(), nullptr);
+    EXPECT_NE(ReadyLease.GetSRB(), nullptr);
+    EXPECT_EQ(CreateCount, 1u);
+
+    PendingReady = true;
+    EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(FailedLease.GetPreparationStatus(), RADIENT_STATUS_NOT_FOUND);
+    EXPECT_EQ(PendingLease.GetPreparationStatus(), RADIENT_STATUS_OK);
+    EXPECT_NE(PendingLease.GetSRB(), nullptr);
+    EXPECT_EQ(FailedResolveCount, 1u);
+    EXPECT_EQ(CreateCount, 2u);
 }
 
 TEST(RadientMaterialSRBTableTest, ReleasesTexturesWithLastLease)
@@ -445,28 +705,92 @@ TEST(RadientMaterialSRBTableTest, ReleasesTexturesWithLastLease)
     EXPECT_EQ(Table.GetSize(), 1u);
 }
 
+TEST(RadientMaterialSRBTableTest, PendingEntriesDoNotRetainReleasedTextures)
+{
+    RadientMaterialSRBTable             Table;
+    TestMaterialSRBRecipe               Recipe{1};
+    RefCntWeakPtr<IRadientTextureAsset> pWeakTexture{Recipe.Slots[0].pTexture};
+    RadientMaterialSRBLease             Lease = Recipe.Acquire(Table);
+    Recipe.Clear();
+    ASSERT_TRUE(Lease);
+
+    Uint32                                                       ResolveCount = 0;
+    Uint32                                                       CreateCount  = 0;
+    const RadientMaterialSRBTable::ResolveTextureSRVCallbackType ResolveTextureSRV =
+        [&ResolveCount](const RadientMaterialTextureSRBSlot&) {
+            ++ResolveCount;
+            return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_PENDING, nullptr};
+        };
+    const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+        [&CreateCount](ITextureView* const*, Uint32) {
+            ++CreateCount;
+            return MakeTestSRB();
+        };
+
+    ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_PENDING);
+    EXPECT_NE(pWeakTexture.Lock(), nullptr);
+    Lease = {};
+    EXPECT_EQ(pWeakTexture.Lock(), nullptr);
+    EXPECT_EQ(Table.GetSize(), 1u);
+
+    EXPECT_EQ(Table.Prepare(1, 1, 10, ResolveTextureSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(ResolveCount, 1u);
+    EXPECT_EQ(CreateCount, 0u);
+    EXPECT_EQ(Table.GetSize(), 0u);
+}
+
+TEST(RadientMaterialSRBTableTest, LeaseCanOutliveTable)
+{
+    RadientMaterialSRBLease               Lease;
+    RefCntWeakPtr<IRadientTextureAsset>   pWeakTexture;
+    RefCntWeakPtr<IShaderResourceBinding> pWeakSRB;
+    {
+        RadientMaterialSRBTable Table;
+        TestMaterialSRBRecipe   Recipe{1};
+        pWeakTexture = Recipe.Slots[0].pTexture;
+        Lease        = Recipe.Acquire(Table);
+        Recipe.Clear();
+        ASSERT_TRUE(Lease);
+
+        ASSERT_EQ(Table.Prepare(1, 1, 10, ResolveTestSRV,
+                                [](ITextureView* const*, Uint32) { return MakeTestSRB(); }),
+                  RADIENT_STATUS_OK);
+        pWeakSRB = Lease.GetSRB();
+    }
+
+    EXPECT_EQ(Lease.GetPreparationStatus(), RADIENT_STATUS_OK);
+    EXPECT_NE(pWeakTexture.Lock(), nullptr);
+    EXPECT_NE(pWeakSRB.Lock(), nullptr);
+    Lease = {};
+    EXPECT_EQ(pWeakTexture.Lock(), nullptr);
+    EXPECT_EQ(pWeakSRB.Lock(), nullptr);
+}
+
 TEST(RadientMaterialSRBTableTest, RemovesReleasedEntryDuringPrepare)
 {
-    RadientMaterialSRBTable Table;
+    RadientMaterialSRBTable                              Table;
+    Uint32                                               CreateCount = 0;
+    const RadientMaterialSRBTable::CreateSRBCallbackType CreateSRB =
+        [&CreateCount](ITextureView* const*, Uint32) {
+            ++CreateCount;
+            return MakeTestSRB();
+        };
 
+    RefCntWeakPtr<IShaderResourceBinding> pWeakSRB;
     {
         const RadientMaterialSRBLease Lease = TestMaterialSRBRecipe{1}.Acquire(Table);
         ASSERT_TRUE(Lease);
+        ASSERT_EQ(Table.Prepare(1, 0, 0, ResolveTestSRV, CreateSRB), RADIENT_STATUS_OK);
+        ASSERT_NE(Lease.GetSRB(), nullptr);
+        pWeakSRB = Lease.GetSRB();
+        EXPECT_EQ(Table.Prepare(1, 0, 0, ResolveTestSRV, CreateSRB), RADIENT_STATUS_OK);
+        EXPECT_EQ(CreateCount, 1u);
     }
+    EXPECT_EQ(pWeakSRB.Lock(), nullptr);
     EXPECT_EQ(Table.GetSize(), 1u);
 
-    Uint32 CreateCount = 0;
-    ASSERT_EQ(Table.Prepare(
-                  1,
-                  0,
-                  0,
-                  ResolveTestSRV,
-                  [&CreateCount](ITextureView* const*, Uint32) {
-                      ++CreateCount;
-                      return MakeTestSRB();
-                  }),
-              RADIENT_STATUS_OK);
-    EXPECT_EQ(CreateCount, 0u);
+    ASSERT_EQ(Table.Prepare(1, 0, 0, ResolveTestSRV, CreateSRB), RADIENT_STATUS_OK);
+    EXPECT_EQ(CreateCount, 1u);
     EXPECT_EQ(Table.GetSize(), 0u);
 
     const RadientMaterialSRBLease Lease = TestMaterialSRBRecipe{2}.Acquire(Table);

@@ -79,7 +79,7 @@ RADIENT_STATUS CreateMaterial(IRadientMaterialDefinitionAsset* pDefinition,
 {
     static const RadientMaterialAssetManagerSharedPtr pMaterialManager =
         RadientMaterialAssetManager::Create();
-    return pMaterialManager->CreateMaterial(pDefinition, ppMaterial);
+    return pMaterialManager->CreateMaterial({pDefinition}, ppMaterial);
 }
 
 RefCntAutoPtr<IRadientMaterialDefinitionAsset> CreateDefinition(
@@ -135,6 +135,7 @@ TEST(RadientMaterialTest, DefinitionCopiesSchemaAndDefaults)
     char          DefinitionName[] = "Copied definition";
     char          ParameterName[]  = "BaseColor";
     char          ReferenceURI[]   = "material-definition://copied";
+    char          ReferenceBase[]  = "opaque:source/document";
     RadientFloat4 DefaultColor{0.1f, 0.2f, 0.3f, 0.4f};
 
     RadientMaterialParameterDesc Parameter{};
@@ -144,7 +145,7 @@ TEST(RadientMaterialTest, DefinitionCopiesSchemaAndDefaults)
 
     RadientComputeMaterialDefinitionDesc DefinitionDesc{};
     DefinitionDesc.Name           = DefinitionName;
-    DefinitionDesc.Reference      = {ReferenceURI, 11};
+    DefinitionDesc.Reference      = {ReferenceURI, 11, ReferenceBase};
     DefinitionDesc.pParameters    = &Parameter;
     DefinitionDesc.ParameterCount = 1;
 
@@ -155,6 +156,7 @@ TEST(RadientMaterialTest, DefinitionCopiesSchemaAndDefaults)
     DefinitionName[0] = 'X';
     ParameterName[0]  = 'X';
     ReferenceURI[0]   = 'X';
+    ReferenceBase[0]  = 'X';
     DefaultColor      = {};
 
     const RadientMaterialDefinitionDesc& StoredDesc = pDefinition->GetDesc();
@@ -162,6 +164,7 @@ TEST(RadientMaterialTest, DefinitionCopiesSchemaAndDefaults)
     EXPECT_EQ(StoredDesc.Type, RADIENT_MATERIAL_DEFINITION_TYPE_COMPUTE);
     EXPECT_STREQ(StoredDesc.Reference.URI, "material-definition://copied");
     EXPECT_EQ(StoredDesc.Reference.Version, 11u);
+    EXPECT_STREQ(StoredDesc.Reference.BaseURI, "opaque:source/document");
     ASSERT_EQ(StoredDesc.ParameterCount, 1u);
     ASSERT_NE(StoredDesc.pParameters, nullptr);
     EXPECT_STREQ(pDefinition->GetReference().URI, "material-definition://copied");
@@ -914,6 +917,57 @@ TEST(RadientMaterialTest, DefinitionOwnsAndAppliesShaderDataInitializations)
     Expected[5] = 0xbb;
     std::memcpy(Expected.data() + Mapping.Offset, &DefaultValue, sizeof(DefaultValue));
     EXPECT_EQ(ShaderData, Expected);
+}
+
+TEST(RadientMaterialTest, DefinitionPacksShaderInitializationsAfterStrings)
+{
+    // A texture parameter has no default-value bytes to provide spare alignment
+    // padding. Null name/URI and parameter name "ab" exposed the original overrun.
+    RadientMaterialParameterDesc Parameter{};
+    Parameter.Name = "ab";
+    Parameter.Type = RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE;
+
+    // Exercise every string-length remainder modulo the initialization alignment,
+    // including the distinct handling of null and empty strings.
+    const std::array<const char*, 5> Strings{nullptr, "", "a", "ab", "abc"};
+    for (const char* Name : Strings)
+    {
+        for (const char* URI : Strings)
+        {
+            SCOPED_TRACE(testing::Message() << "Name: " << (Name != nullptr ? Name : "<null>")
+                                            << "; URI: " << (URI != nullptr ? URI : "<null>"));
+
+            RadientComputeMaterialDefinitionDesc DefinitionDesc{};
+            DefinitionDesc.Name           = Name;
+            DefinitionDesc.Reference.URI  = URI;
+            DefinitionDesc.pParameters    = &Parameter;
+            DefinitionDesc.ParameterCount = 1;
+
+            constexpr Uint32                              ExpectedValue = 0x12345678u;
+            Uint32                                        InitialValue  = ExpectedValue;
+            const RadientMaterialShaderDataInitialization Initialization{&InitialValue, sizeof(InitialValue), 0};
+            RadientMaterialShaderDataLayoutDesc           ShaderDataLayout{};
+            ShaderDataLayout.Size                = sizeof(InitialValue);
+            ShaderDataLayout.pInitializations    = &Initialization;
+            ShaderDataLayout.InitializationCount = 1;
+
+            RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+            ASSERT_EQ(CreateDefinition(DefinitionDesc, ShaderDataLayout, &pDefinition), RADIENT_STATUS_OK);
+            ASSERT_NE(pDefinition, nullptr);
+            EXPECT_STREQ(pDefinition->GetDesc().Name, Name != nullptr ? Name : "");
+            EXPECT_STREQ(pDefinition->GetReference().URI, URI);
+            EXPECT_STREQ(pDefinition->GetParameterDesc(0).Name, "ab");
+
+            InitialValue = 0;
+            RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+            ASSERT_EQ(CreateMaterial(pDefinition, &pMaterial), RADIENT_STATUS_OK);
+            ASSERT_NE(pMaterial, nullptr);
+
+            Uint32 ShaderData = 0;
+            static_cast<RadientMaterialDefinitionImpl&>(*pDefinition).WriteShaderData(*pMaterial, &ShaderData);
+            EXPECT_EQ(ShaderData, ExpectedValue);
+        }
+    }
 }
 
 TEST(RadientMaterialTest, DefinitionPacksTextureShaderData)

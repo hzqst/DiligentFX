@@ -50,17 +50,24 @@ struct RadientTesseraGeometryFrameAttribs
     RadientEntityID               Camera                = InvalidRadientEntityID;
     ITextureView*                 pPrefilteredEnvMapSRV = nullptr;
     float2                        CameraJitter;
-    PBR_Renderer::DebugViewType   DebugView = PBR_Renderer::DebugViewType::None;
+    PBR_Renderer::DebugViewType   DebugView             = PBR_Renderer::DebugViewType::None;
+    float                         SSRRoughnessThreshold = 0.f;
 };
 
 /// Shared Tessera renderer state used by geometry passes.
 class RadientTesseraGeometryRenderer
 {
 public:
+    // Each G-buffer semantic has its own bit in the pixel shader's PSO key.
+    static constexpr PBR_Renderer::PSO_FLAGS GetOutputFlag(RadientFrameRenderTargets::GBufferTarget Target) noexcept;
+
+    static const PBR_Renderer::PSO_FLAGS AllOutputFlags;
+
     RadientTesseraGeometryRenderer(Uint32                                MaterialTextureSlotCount,
                                    const RadientMaterialDefaultTextures& DefaultTextures,
                                    Uint32                                MultiDrawBatchSize        = 16,
-                                   Uint32                                MaxActiveMorphTargetCount = 4);
+                                   Uint32                                MaxActiveMorphTargetCount = 4,
+                                   Uint32                                OITLayerCount             = 0);
 
     /// Initializes renderer-global resources and retries dependencies that may
     /// have become ready since the previous frame.
@@ -118,12 +125,39 @@ private:
 
     RadientMaterialDefaultTextures        m_DefaultMaterialTextures;
     RadientMaterialDefaultTextureBindings m_DefaultMaterialTextureBindings;
-    Uint32                                m_MaterialTextureSlotCount            = 8;
-    Uint32                                m_MultiDrawBatchSize                  = 16;
-    Uint32                                m_MaxActiveMorphTargetCount           = 4;
+    Uint32                                m_MaterialTextureSlotCount  = 8;
+    Uint32                                m_MultiDrawBatchSize        = 16;
+    Uint32                                m_MaxActiveMorphTargetCount = 4;
+    const Uint32                          m_OITLayerCount;
     bool                                  m_DefaultMaterialTextureBindingsReady = false;
 
     PBR_Renderer::PSO_FLAGS m_BaseRenderFlags = PBR_Renderer::PSO_FLAG_NONE;
 };
+
+constexpr PBR_Renderer::PSO_FLAGS RadientTesseraGeometryRenderer::GetOutputFlag(RadientFrameRenderTargets::GBufferTarget Target) noexcept
+{
+    using Targets = RadientFrameRenderTargets;
+    static_assert((Targets::GBUFFER_TARGET_SCENE_COLOR == 0 &&
+                   Targets::GBUFFER_TARGET_MOTION_VECTOR == 1 &&
+                   Targets::GBUFFER_TARGET_NORMAL == 2 &&
+                   Targets::GBUFFER_TARGET_SSR_RESPONSE == 3 &&
+                   Targets::GBUFFER_TARGET_REMAINING_LIGHTING == 4 &&
+                   Targets::GBUFFER_TARGET_COUNT == 5),
+                  "Update the Tessera G-buffer output mapping");
+
+    constexpr Uint64 FirstBit = PBR_Renderer::PSO_FLAG_FIRST_USER_DEFINED;
+    static_assert(FirstBit > PBR_Renderer::PSO_FLAG_ALL && (FirstBit & (FirstBit - 1)) == 0,
+                  "The first output flag must be a single bit above the built-in PBR flags");
+    static_assert(static_cast<PBR_Renderer::PSO_FLAGS>(FirstBit << (Targets::GBUFFER_TARGET_COUNT - 1)) != 0,
+                  "The G-buffer outputs must fit in the user-defined PBR flags");
+    return static_cast<PBR_Renderer::PSO_FLAGS>(FirstBit << Target);
+}
+
+inline constexpr PBR_Renderer::PSO_FLAGS RadientTesseraGeometryRenderer::AllOutputFlags =
+    GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_SCENE_COLOR) |
+    GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_MOTION_VECTOR) |
+    GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_NORMAL) |
+    GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_SSR_RESPONSE) |
+    GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_REMAINING_LIGHTING);
 
 } // namespace Diligent

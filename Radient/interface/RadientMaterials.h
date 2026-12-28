@@ -393,6 +393,18 @@ struct RadientStandardMaterialDefinitionCreateInfo
 typedef struct RadientStandardMaterialDefinitionCreateInfo RadientStandardMaterialDefinitionCreateInfo;
 
 
+/// Material instance creation attributes.
+struct RadientMaterialCreateInfo
+{
+    /// Required Radient material definition. The created material retains it.
+    IRadientMaterialDefinitionAsset* pDefinition DEFAULT_INITIALIZER(nullptr);
+
+    /// Optional material instance name. Copied during creation.
+    const Char* Name DEFAULT_INITIALIZER(nullptr);
+};
+typedef struct RadientMaterialCreateInfo RadientMaterialCreateInfo;
+
+
 // {FD30372C-A009-425B-A649-1AE74E33EA46}
 static DILIGENT_CONSTEXPR INTERFACE_ID IID_RadientMaterialDefinitionAsset =
     {0xfd30372c, 0xa009, 0x425b, {0xa6, 0x49, 0x1a, 0xe7, 0x4e, 0x33, 0xea, 0x46}};
@@ -483,7 +495,11 @@ DILIGENT_END_INTERFACE
 
 // clang-format off
 
-/// Definition-backed material asset with editable parameters and surface state.
+/// Definition-backed material asset with parameters and optional surface state.
+///
+/// The asset manager's shared default material is read-only. Materials created
+/// through IRadientAssetManager::CreateMaterial() are editable, including those
+/// created from the default material's definition.
 ///
 /// Writers may initialize all properties before the asset's load status, GPU
 /// resource status, or render view is first queried. After that, non-texture
@@ -502,7 +518,7 @@ DILIGENT_END_INTERFACE
 /// With asynchronous pipeline compilation, affected geometry is skipped until
 /// its pipelines are ready.
 ///
-/// Radient-created material assets expose IRadientAnimationDestination through
+/// Editable Radient materials expose IRadientAnimationDestination through
 /// QueryInterface(). RadientMaterialAnimationSchemaID addresses non-texture
 /// parameters by their reflected names, including custom parameters and array
 /// ranges. RadientSurfaceMaterialAnimationSchemaID exposes surface alpha cutoff.
@@ -523,22 +539,26 @@ DILIGENT_BEGIN_INTERFACE(IRadientMaterialAsset, IRadientAsset)
     /// Handle to pData. DataSize must exactly match the parameter's native data
     /// size. Texture parameters are not accepted.
     VIRTUAL RADIENT_STATUS METHOD(GetParameter)(THIS_
-                                                RadientMaterialParameterHandle Handle,
-                                                void*                          pData,
-                                                Uint32                         DataSize) CONST PURE;
+                                                const RadientMaterialParameterHandle REF Handle,
+                                                void*                                    pData,
+                                                Uint32                                   DataSize) CONST PURE;
 
     /// Returns the texture identified by Handle and ArrayIndex. When the texture
     /// is not null, the method calls AddRef() and the caller must call Release().
     /// A null pointer is a valid texture value. On failure, ppTexture is set to null.
     VIRTUAL RADIENT_STATUS METHOD(GetTexture)(THIS_
-                                              RadientMaterialParameterHandle Handle,
-                                              Uint32                         ArrayIndex,
-                                              IRadientTextureAsset**         ppTexture) CONST PURE;
+                                              const RadientMaterialParameterHandle REF Handle,
+                                              Uint32                                   ArrayIndex,
+                                              IRadientTextureAsset**                   ppTexture) CONST PURE;
 
     /// Creates a reusable writer with no pending changes. On success, ppWriter
-    /// receives a strong reference to the writer.
+    /// receives a strong reference to the writer. A read-only material returns
+    /// RADIENT_STATUS_INVALID_OPERATION and sets *ppWriter to null.
     VIRTUAL RADIENT_STATUS METHOD(CreateWriter)(THIS_
                                                 IRadientMaterialWriter** ppWriter) PURE;
+
+    /// Returns True if the material cannot be edited or targeted by animation.
+    VIRTUAL Bool METHOD(IsReadOnly)(THIS) CONST PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -551,6 +571,7 @@ DILIGENT_END_INTERFACE
 #    define IRadientMaterialAsset_GetParameter(This, ...) CALL_IFACE_METHOD(RadientMaterialAsset, GetParameter,  This, __VA_ARGS__)
 #    define IRadientMaterialAsset_GetTexture(This, ...)   CALL_IFACE_METHOD(RadientMaterialAsset, GetTexture,    This, __VA_ARGS__)
 #    define IRadientMaterialAsset_CreateWriter(This, ...) CALL_IFACE_METHOD(RadientMaterialAsset, CreateWriter,  This, __VA_ARGS__)
+#    define IRadientMaterialAsset_IsReadOnly(This)        CALL_IFACE_METHOD(RadientMaterialAsset, IsReadOnly,    This)
 
 #endif
 
@@ -621,16 +642,16 @@ DILIGENT_BEGIN_INTERFACE(IRadientMaterialWriter, IObject)
     /// value. Returns RADIENT_STATUS_NO_CHANGE only if this writer already has an
     /// identical pending assignment.
     VIRTUAL RADIENT_STATUS METHOD(SetParameter)(THIS_
-                                                RadientMaterialParameterHandle Handle,
-                                                const void*                    pData,
-                                                Uint32                         DataSize) PURE;
+                                                const RadientMaterialParameterHandle REF Handle,
+                                                const void*                              pData,
+                                                Uint32                                   DataSize) PURE;
 
 #if DILIGENT_CPP_INTERFACE
     /// Replaces the complete value or value array identified by Handle, inferring
     /// the native data size from Value.
     template <typename ValueType>
-    RADIENT_STATUS SetParameter(RadientMaterialParameterHandle Handle,
-                                const ValueType&                Value)
+    RADIENT_STATUS SetParameter(const RadientMaterialParameterHandle& Handle,
+                                const ValueType&                     Value)
     {
         static_assert(std::is_trivially_copyable<ValueType>::value,
                       "Material parameter values must be trivially copyable");
@@ -650,9 +671,9 @@ DILIGENT_BEGIN_INTERFACE(IRadientMaterialWriter, IObject)
     /// initialization is rejected by Commit(); assigning the existing texture is
     /// accepted as a no-op.
     VIRTUAL RADIENT_STATUS METHOD(SetTexture)(THIS_
-                                              RadientMaterialParameterHandle Handle,
-                                              Uint32                         ArrayIndex,
-                                              IRadientTextureAsset*          pTexture) PURE;
+                                              const RadientMaterialParameterHandle REF Handle,
+                                              Uint32                                   ArrayIndex,
+                                              IRadientTextureAsset*                    pTexture) PURE;
 
     /// Applies the writer's pending changes to its material asset as one logical
     /// update. This is the authoritative check for whether the assignments change

@@ -29,6 +29,7 @@
 #include "Assets/RadientMeshVertexSource.hpp"
 #include "Assets/RadientMeshViewSource.hpp"
 #include "Assets/RadientMaterialAssetManager.hpp"
+#include "Assets/RadientTextureAssetManager.hpp"
 #include "ThreadPool.hpp"
 #include "ThreadSignal.hpp"
 #include "TestingEnvironment.hpp"
@@ -41,6 +42,7 @@
 #include <array>
 #include <atomic>
 #include <memory>
+#include <limits>
 #include <string>
 #include <thread>
 #include <utility>
@@ -50,6 +52,26 @@ using namespace Diligent;
 
 namespace
 {
+
+
+// A client wrapper supplies its own reference while retaining a real material.
+class ContextualMaterial final : public Testing::TestMaterialAssetWrapper
+{
+public:
+    ContextualMaterial(IReferenceCounters* Counters, IRadientMaterialAsset* Material, const char* BaseURI) :
+        TestMaterialAssetWrapper{Counters, Material},
+        m_BaseURI{BaseURI != nullptr ? BaseURI : ""}
+    {
+        m_Reference = {"material%20name", 1, BaseURI != nullptr ? m_BaseURI.c_str() : nullptr};
+    }
+
+    const RadientAssetReference& DILIGENT_CALL_TYPE GetReference() const override { return m_Reference; }
+    const Char* DILIGENT_CALL_TYPE                  GetName() const override { return nullptr; }
+
+private:
+    std::string           m_BaseURI;
+    RadientAssetReference m_Reference;
+};
 
 bool IsAcceptedOrMissingGPU(RADIENT_STATUS Status)
 {
@@ -133,16 +155,15 @@ RadientMeshViewCreateInfo MakeMeshView(RadientMeshPrimitiveCreateInfo& Primitive
     return ViewCI;
 }
 
-MeshSources MakeCustomLayoutMeshSources()
+MeshSources MakeCustomLayoutMeshSources(IRadientDataBlob* pPositions = nullptr)
 {
-    MeshSources Sources = MakeMeshSources();
+    MeshSources Sources = MakeMeshSources({0, 1, 2}, pPositions);
 
     // Preconfigure a custom destination layout. The manager must preserve this
     // layout instead of overwriting it with the default Radient layout.
     const std::array<GLTF::VertexAttributeDesc, 1> PaddedPosition{
         GLTF::VertexAttributeDesc{GLTF::PositionAttributeName, 0, VT_FLOAT32, 3, Uint32{16}}};
-    EXPECT_EQ(Sources.pVertexSource->SetVertexAttributes(PaddedPosition.data(), static_cast<Uint32>(PaddedPosition.size())),
-              RADIENT_STATUS_OK);
+    EXPECT_EQ(Sources.pVertexSource->SetVertexAttributes(PaddedPosition), RADIENT_STATUS_OK);
 
     return Sources;
 }
@@ -299,6 +320,93 @@ TEST(RadientMeshAssetManagerTest, DrawableMeshRemainsPendingUntilPayloadIsReady)
     EXPECT_EQ(Desc.pMorphTargets, nullptr);
 }
 
+TEST(RadientMeshAssetManagerTest, MaterialFailureBeforeAndAfterMeshConstruction)
+{
+    auto pMeshPool        = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto pTexturePool     = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto pMeshManager     = RadientMeshAssetManager::Create({});
+    auto pMaterialManager = RadientMaterialAssetManager::Create();
+
+    // Fail the queued texture load without throwing from the image decoder on WebAssembly.
+    RefCntAutoPtr<Testing::TestRadientAssetResolver> pResolver{MakeNewRCObj<Testing::TestRadientAssetResolver>()()};
+    pResolver->AddAsset("texture.png", "memory://assets/texture.png", {});
+    pResolver->SetOpenAssetStatus(RADIENT_STATUS_FAILED);
+    RadientTextureAssetManager::CreateInfo ManagerCI;
+    ManagerCI.pAssetResolver = pResolver;
+    auto pTextureManager     = RadientTextureAssetManager::Create(ManagerCI);
+
+    RadientTextureLoadInfoX LoadInfo;
+    LoadInfo.SetURI("texture.png");
+    RefCntAutoPtr<IRadientTextureAsset> pTexture;
+    ASSERT_EQ(pTextureManager->LoadTexture(*pTexturePool, LoadInfo, &pTexture), RADIENT_STATUS_PENDING);
+
+    RadientMaterialParameterDesc Parameter;
+    Parameter.Name            = "Texture";
+    Parameter.Type            = RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE;
+    Parameter.pDefaultTexture = pTexture;
+    RadientComputeMaterialDefinitionDesc DefinitionDesc;
+    DefinitionDesc.Name           = "Failed material";
+    DefinitionDesc.pParameters    = &Parameter;
+    DefinitionDesc.ParameterCount = 1;
+    RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+    ASSERT_EQ(RadientMaterialAssetManager::CreateDefinition(DefinitionDesc, &pDefinition), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+    ASSERT_EQ(pMaterialManager->CreateMaterial({pDefinition}, &pMaterial), RADIENT_STATUS_OK);
+
+    for (bool FailBeforeConstruction : {false, true})
+    {
+        SCOPED_TRACE(FailBeforeConstruction);
+        // A distinct second material ensures a fresh mesh payload on each iteration.
+        auto                                 pOther = CreateDefaultMaterial(*pMaterialManager);
+        RefCntWeakPtr<IRadientMaterialAsset> WeakOther{pOther.RawPtr()};
+        const RadientMeshPrimitiveCreateInfo Primitives[] = {
+            {nullptr, 0, 3, pMaterial},
+            {nullptr, 0, 3, pOther}};
+        const RadientMeshViewCreateInfo  View{Primitives, 2};
+        RefCntAutoPtr<IRadientMeshAsset> pMesh;
+        ASSERT_EQ(CreateMeshViewFromSource(*pMeshManager, *pMeshPool, MakeMeshSources(), View, pMesh), RADIENT_STATUS_PENDING);
+        DrainThreadPool(*pMeshPool);
+        ASSERT_NE(pMeshManager->GetMeshPayload(pMesh), nullptr);
+
+        if (!FailBeforeConstruction)
+        {
+            EXPECT_EQ(pMeshManager->GetLoadStatus(pMesh), RADIENT_STATUS_PENDING);
+            DrainThreadPool(*pTexturePool);
+        }
+
+        ASSERT_EQ(pMaterialManager->GetLoadStatus(pMaterial), RADIENT_STATUS_FAILED);
+        EXPECT_EQ(pMeshManager->GetLoadStatus(pMesh), RADIENT_STATUS_FAILED);
+        EXPECT_EQ(pMeshManager->GetGPUResourceStatus(pMesh), RADIENT_STATUS_FAILED);
+        EXPECT_EQ(pMesh->GetDesc().PrimitiveCount, 0u);
+        for (bool RequireGPU : {false, true})
+        {
+            const auto Drawable = pMeshManager->GetDrawableMesh(pMesh, RequireGPU);
+            EXPECT_EQ(Drawable.Status, RADIENT_STATUS_FAILED);
+            EXPECT_EQ(Drawable.pMesh, nullptr);
+        }
+
+        // The first material's failure must not truncate the primitive list.
+        pOther.Release();
+        EXPECT_TRUE(WeakOther.IsValid());
+        pMesh.Release();
+        EXPECT_FALSE(WeakOther.IsValid());
+    }
+    // A specific error on a later primitive takes priority over the texture load failure.
+    const auto pInvalid = Testing::MakeTestMaterialAsset();
+    ASSERT_EQ(pMaterialManager->GetLoadStatus(pInvalid), RADIENT_STATUS_INVALID_ARGUMENT);
+    const RadientMeshPrimitiveCreateInfo Primitives[] = {
+        {nullptr, 0, 3, pMaterial},
+        {nullptr, 0, 3, pInvalid}};
+    RefCntAutoPtr<IRadientMeshAsset> pMesh;
+    ASSERT_EQ(CreateMeshViewFromSource(*pMeshManager, *pMeshPool, MakeMeshSources(), {Primitives, 2}, pMesh), RADIENT_STATUS_PENDING);
+    DrainThreadPool(*pMeshPool);
+    EXPECT_EQ(pMeshManager->GetLoadStatus(pMesh), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pMeshManager->GetGPUResourceStatus(pMesh), RADIENT_STATUS_INVALID_ARGUMENT);
+
+    pTexturePool->StopThreads();
+    pMeshPool->StopThreads();
+}
+
 TEST(RadientMeshAssetManagerTest, CreateMeshDataAcceptsVertexAndIndexSources)
 {
     // Mesh data creation enqueues asynchronous work, so the test needs at
@@ -368,7 +476,7 @@ TEST(RadientMeshAssetManagerTest, ReflectsSparseVertexBufferSlotsWithoutGPUResou
     // no GPU pool is available: the sole active slot is reflected as buffer 0.
     MeshSources                     Sources = MakeMeshSources();
     const GLTF::VertexAttributeDesc Position{GLTF::PositionAttributeName, 3, VT_FLOAT32, 3};
-    ASSERT_EQ(Sources.pVertexSource->SetVertexAttributes(&Position, 1), RADIENT_STATUS_OK);
+    ASSERT_EQ(Sources.pVertexSource->SetVertexAttributes({&Position, 1}), RADIENT_STATUS_OK);
     RadientMeshPrimitiveCreateInfo   Primitive;
     const RadientMeshViewCreateInfo  View = MakeMeshView(Primitive);
     RefCntAutoPtr<IRadientMeshAsset> pMesh;
@@ -433,7 +541,7 @@ TEST(RadientMeshAssetManagerTest, ReflectionReportsStoredIndexType)
     EXPECT_EQ(Desc.pGeometries[0].VertexCount, 3u);
 }
 
-TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesPrimitiveNames)
+TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesMeshAndPrimitiveNames)
 {
     auto                pThreadPool  = CreateThreadPool(ThreadPoolCreateInfo{0});
     auto                pMeshManager = RadientMeshAssetManager::Create({});
@@ -446,13 +554,15 @@ TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesPrimitiv
     std::array<RefCntAutoPtr<IRadientMeshAsset>, Names.size()> Meshes;
     for (size_t MeshIndex = 0; MeshIndex < Meshes.size(); ++MeshIndex)
     {
-        std::string                     Name = Names[MeshIndex] != nullptr ? Names[MeshIndex] : "";
-        RadientMeshPrimitiveCreateInfo  Primitive{};
-        const RadientMeshViewCreateInfo View = MakeMeshView(Primitive);
-        Primitive.Name                       = Names[MeshIndex] != nullptr ? Name.c_str() : nullptr;
+        std::string                    Name = Names[MeshIndex] != nullptr ? Names[MeshIndex] : "";
+        RadientMeshPrimitiveCreateInfo Primitive{};
+        RadientMeshViewCreateInfo      View = MakeMeshView(Primitive);
+        Primitive.Name                      = Names[MeshIndex] != nullptr ? Name.c_str() : nullptr;
+        View.Name                           = Primitive.Name;
         EXPECT_TRUE(IsAcceptedOrMissingGPU(pMeshManager->CreateMeshView(*pThreadPool, &GeometryData, 1, View, &Meshes[MeshIndex])));
         ASSERT_NE(Meshes[MeshIndex], nullptr);
         Name.assign("overwritten source name");
+        EXPECT_STREQ(Meshes[MeshIndex]->GetName(), MeshIndex < 2 ? nullptr : Names[MeshIndex]);
     }
     DrainThreadPool(*pThreadPool);
 
@@ -465,6 +575,7 @@ TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesPrimitiv
         ASSERT_NE(Desc.pGeometries, nullptr);
         ASSERT_EQ(Desc.PrimitiveCount, 1u);
         ASSERT_NE(Desc.pPrimitives, nullptr);
+        EXPECT_STREQ(Meshes[MeshIndex]->GetName(), MeshIndex < 2 ? nullptr : Names[MeshIndex]);
         EXPECT_STREQ(Desc.pPrimitives[0].Name, Names[MeshIndex]);
         EXPECT_EQ(RadientMeshAssetManager::GetMeshVertexData(Meshes[MeshIndex]), Geometry.pVertexData.RawPtr());
         EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Meshes[MeshIndex]), Geometry.pIndexData.RawPtr());
@@ -480,10 +591,11 @@ TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesPrimitiv
     // A cache hit after the payload is ready also keeps its own copied name.
     RefCntAutoPtr<IRadientMeshAsset> pCachedMesh;
     {
-        std::string                     Name = "cached primitive";
-        RadientMeshPrimitiveCreateInfo  Primitive{};
-        const RadientMeshViewCreateInfo View = MakeMeshView(Primitive);
-        Primitive.Name                       = Name.c_str();
+        std::string                    Name = "cached primitive";
+        RadientMeshPrimitiveCreateInfo Primitive{};
+        RadientMeshViewCreateInfo      View = MakeMeshView(Primitive);
+        Primitive.Name                      = Name.c_str();
+        View.Name                           = "cached mesh";
         EXPECT_TRUE(IsAcceptedOrMissingGPU(pMeshManager->CreateMeshView(*pThreadPool, &GeometryData, 1, View, &pCachedMesh)));
     }
     ASSERT_NE(pCachedMesh, nullptr);
@@ -509,6 +621,7 @@ TEST(RadientMeshAssetManagerTest, MeshViewCacheSharesPayloadAndPreservesPrimitiv
     EXPECT_EQ(pCachedMesh->GetDesc().pGeometries, CachedDesc.pGeometries);
     EXPECT_EQ(pCachedMesh->GetDesc().pPrimitives, CachedDesc.pPrimitives);
     EXPECT_EQ(pCachedMesh->GetDesc().pPrimitives[0].Name, pCachedName);
+    EXPECT_STREQ(pCachedMesh->GetName(), "cached mesh");
     EXPECT_STREQ(pCachedName, "cached primitive");
     EXPECT_EQ(CachedDesc.pGeometries[0].VertexCount, 3u);
 }
@@ -728,7 +841,7 @@ TEST(RadientMeshAssetManagerTest, ConcurrentIdenticalSourcesSharePayloads)
     }
 
     while (ReadyCount.load(std::memory_order_acquire) != ThreadCount)
-        std::this_thread::yield();
+        Testing::TestingEnvironment::YieldExecution();
 
     StartSignal.Trigger(true);
 
@@ -1023,8 +1136,10 @@ TEST(RadientMeshAssetManagerTest, CreateMeshAcceptsMultipleGeometrySources)
     ASSERT_NE(DefaultGeometry.pVertexData, nullptr);
     ASSERT_NE(DefaultGeometry.pIndexData, nullptr);
 
-    MeshGeometryHandles CustomGeometry;
-    EXPECT_TRUE(IsAcceptedOrMissingGPU(CreateMeshGeometryData(*pMeshManager, *pThreadPool, MakeCustomLayoutMeshSources(), CustomGeometry)));
+    const std::array<RadientFloat3, 3>    CustomPositions{{{3, 4, 5}, {3, 8, 6}, {9, 5, 4}}};
+    const RefCntAutoPtr<IRadientDataBlob> CustomBlob = Testing::MakeTestDataBlob(CustomPositions.data(), sizeof(CustomPositions));
+    MeshGeometryHandles                   CustomGeometry;
+    EXPECT_TRUE(IsAcceptedOrMissingGPU(CreateMeshGeometryData(*pMeshManager, *pThreadPool, MakeCustomLayoutMeshSources(CustomBlob), CustomGeometry)));
     ASSERT_NE(CustomGeometry.pVertexData, nullptr);
     ASSERT_NE(CustomGeometry.pIndexData, nullptr);
 
@@ -1099,11 +1214,15 @@ TEST(RadientMeshAssetManagerTest, CreateMeshAcceptsMultipleGeometrySources)
     ASSERT_EQ(Desc.PrimitiveCount, 3u);
     ASSERT_NE(Desc.pPrimitives, nullptr);
     const std::array<Uint32, 3> ReflectedGeometryIndices{0, 1, 0};
+    const RadientBounds         CustomBounds{{3, 4, 4}, {9, 8, 6}};
+    const RadientBounds         DefaultBounds{{0, 0, 0}, {1, 1, 0}};
+    EXPECT_EQ(Desc.LocalBounds, (RadientBounds{DefaultBounds.Min, CustomBounds.Max}));
     for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < Desc.PrimitiveCount; ++PrimitiveIndex)
     {
         const RadientMeshPrimitiveDesc& Primitive = Desc.pPrimitives[PrimitiveIndex];
         EXPECT_STREQ(Primitive.Name, Primitives[PrimitiveIndex].Name);
         EXPECT_EQ(Primitive.GeometryIndex, ReflectedGeometryIndices[PrimitiveIndex]);
+        EXPECT_EQ(Primitive.LocalBounds, PrimitiveIndex == 1 ? DefaultBounds : CustomBounds);
         EXPECT_EQ(Primitive.FirstElement, Primitives[PrimitiveIndex].FirstElement);
         EXPECT_EQ(Primitive.ElementCount, Primitives[PrimitiveIndex].ElementCount);
         EXPECT_EQ(Primitive.pMaterial, Primitives[PrimitiveIndex].pMaterial);
@@ -1267,6 +1386,29 @@ TEST(RadientMeshAssetManagerTest, MeshViewCacheDistinguishesMaterialsFromDiffere
     pThreadPool->StopThreads();
 }
 
+// Invalid bounds on a later primitive reject the whole view before it queues a worker task.
+TEST(RadientMeshAssetManagerTest, RejectsInvalidPrimitiveBoundsBeforeQueuingView)
+{
+    RefCntAutoPtr<IThreadPool>       pThreadPool  = CreateThreadPool(ThreadPoolCreateInfo{0});
+    RadientMeshAssetManagerSharedPtr pMeshManager = RadientMeshAssetManager::Create({});
+    MeshGeometryHandles              Geometry;
+    ASSERT_EQ(CreateMeshGeometryData(*pMeshManager, *pThreadPool, MakeMeshSources(), Geometry), RADIENT_STATUS_PENDING);
+    const Uint32 QueueSize = pThreadPool->GetQueueSize();
+
+    const RadientBounds            Inverted{{0, 2, 0}, {1, 1, 0}};
+    RadientMeshPrimitiveCreateInfo Primitives[2]{};
+    Primitives[0].ElementCount                    = 3;
+    Primitives[1].ElementCount                    = 3;
+    Primitives[1].pLocalBounds                    = &Inverted;
+    const RadientMeshGeometryData    GeometryData = MakeGeometryData(Geometry);
+    const RadientMeshViewCreateInfo  ViewCI{Primitives, 2};
+    RefCntAutoPtr<IRadientMeshAsset> pMesh;
+    EXPECT_EQ(pMeshManager->CreateMeshView(*pThreadPool, &GeometryData, 1, ViewCI, &pMesh), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pMesh, nullptr);
+    EXPECT_EQ(pThreadPool->GetQueueSize(), QueueSize);
+    DrainThreadPool(*pThreadPool);
+}
+
 TEST(RadientMeshAssetManagerTest, MeshViewCopiesCreateInfoBeforeAsyncTaskRuns)
 {
     // The view task runs asynchronously, so CreateMeshView() must copy primitive
@@ -1284,7 +1426,7 @@ TEST(RadientMeshAssetManagerTest, MeshViewCopiesCreateInfoBeforeAsyncTaskRuns)
         MeshSources                     Sources  = MakeMeshSources();
         const std::string               Semantic = "POSITION";
         const GLTF::VertexAttributeDesc Attribute{Semantic.c_str(), 0, VT_FLOAT32, 3};
-        ASSERT_EQ(Sources.pVertexSource->SetVertexAttributes(&Attribute, 1), RADIENT_STATUS_OK);
+        ASSERT_EQ(Sources.pVertexSource->SetVertexAttributes({&Attribute, 1}), RADIENT_STATUS_OK);
         EXPECT_EQ(CreateMeshGeometryData(*pMeshManager, *pThreadPool, std::move(Sources), Geometry),
                   RADIENT_STATUS_PENDING);
     }
@@ -1360,6 +1502,94 @@ TEST(RadientMeshAssetManagerTest, MeshTasksKeepManagerAliveUntilCompletion)
     EXPECT_NE(RadientMeshAssetManager::GetMeshPayload(pMesh), nullptr);
 }
 
+// Identical draws share their payload while each view publishes its own primitive boxes and union.
+TEST(RadientMeshAssetManagerTest, ComputesBoundsPerViewOfSharedGeometry)
+{
+    const RefCntAutoPtr<IThreadPool>       Pool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    const RadientMeshAssetManagerSharedPtr Manager = RadientMeshAssetManager::Create({});
+    const std::array<RadientFloat3, 3>     Positions{{{2, -4, 7}, {5, -2, 7}, {3, -6, 7}}};
+    const RefCntAutoPtr<IRadientDataBlob>  Blob   = Testing::MakeTestDataBlob(Positions.data(), sizeof(Positions));
+    IRadientDataBlob* const                Buffer = Blob;
+    RadientVertexLayoutDescX               Layout;
+    Layout.AddBuffer().AddAttribute("POSITION", RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32, 3);
+
+    const RadientBounds            First{{2, -4, 7}, {2, -4, 7}};
+    const RadientBounds            Second{{3, -6, 7}, {5, -2, 7}};
+    const RadientBounds            Whole{{2, -6, 7}, {5, -2, 7}};
+    const RadientBounds            Expanded{{1, -8, 4}, {6, -1, 10}};
+    RadientMeshPrimitiveCreateInfo Primitives[2]{};
+    Primitives[0].ElementCount = 1;
+    Primitives[0].pLocalBounds = &First;
+    Primitives[1].FirstElement = 1;
+    Primitives[1].ElementCount = 2;
+    Primitives[1].pLocalBounds = &Second;
+    RadientMeshCreateInfo CI;
+    CI.VertexData     = {Layout, &Buffer, 3};
+    CI.pPrimitives    = Primitives;
+    CI.PrimitiveCount = 2;
+    RefCntAutoPtr<IRadientMeshAsset> TightMesh;
+    ASSERT_EQ(Manager->CreateMesh(*Pool, CI, &TightMesh), RADIENT_STATUS_PENDING);
+    DrainThreadPool(*Pool);
+
+    // The first one-shot mesh skipped the stream scan. A reusable handle created
+    // on a cache hit must still prepare its own fallback for later views.
+    RefCntAutoPtr<IRadientMeshVertexData> Vertices;
+    ASSERT_EQ(Manager->CreateMeshVertexData(*Pool, CI.VertexData, &Vertices), RADIENT_STATUS_PENDING);
+    const RadientMeshGeometryData Geometry{Vertices};
+    Primitives[0].pLocalBounds = nullptr;
+    Primitives[1].pLocalBounds = &Expanded;
+    const RadientMeshViewCreateInfo  View{Primitives, 2};
+    RefCntAutoPtr<IRadientMeshAsset> MixedMesh;
+    ASSERT_EQ(Manager->CreateMeshView(*Pool, &Geometry, 1, View, &MixedMesh), RADIENT_STATUS_PENDING);
+    DrainThreadPool(*Pool);
+    ASSERT_EQ(Manager->GetLoadStatus(TightMesh), RADIENT_STATUS_OK);
+    ASSERT_EQ(Manager->GetLoadStatus(MixedMesh), RADIENT_STATUS_OK);
+    EXPECT_EQ(Manager->GetMeshPayload(TightMesh), Manager->GetMeshPayload(MixedMesh));
+
+    const RadientMeshAssetDesc& Tight = TightMesh->GetDesc();
+    const RadientMeshAssetDesc& Mixed = MixedMesh->GetDesc();
+    ASSERT_EQ(Tight.PrimitiveCount, 2u);
+    ASSERT_EQ(Mixed.PrimitiveCount, 2u);
+    EXPECT_EQ(Tight.pPrimitives[0].LocalBounds, First);
+    EXPECT_EQ(Tight.pPrimitives[1].LocalBounds, Second);
+    EXPECT_EQ(Tight.LocalBounds, Whole);
+    EXPECT_EQ(Mixed.pPrimitives[0].LocalBounds, Whole);
+    EXPECT_EQ(Mixed.pPrimitives[1].LocalBounds, Expanded);
+    EXPECT_EQ(Mixed.LocalBounds, Expanded);
+}
+
+// A non-finite unused vertex fails a required whole-stream scan; supplied bounds let the draw skip it.
+TEST(RadientMeshAssetManagerTest, NonFinitePositionFailsOnlyWhenBoundsAreScanned)
+{
+    const RefCntAutoPtr<IThreadPool>       Pool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    const RadientMeshAssetManagerSharedPtr Manager = RadientMeshAssetManager::Create({});
+    const std::array<RadientFloat3, 2>     Positions{{{3, 2, 1}, {0, std::numeric_limits<float>::quiet_NaN(), 0}}};
+    const RefCntAutoPtr<IRadientDataBlob>  Blob   = Testing::MakeTestDataBlob(Positions.data(), sizeof(Positions));
+    IRadientDataBlob* const                Buffer = Blob;
+    RadientVertexLayoutDescX               Layout;
+    Layout.AddBuffer().AddAttribute("POSITION", RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32, 3);
+    RadientMeshPrimitiveCreateInfo Primitive;
+    Primitive.ElementCount = 1;
+    const RadientBounds Point{Positions[0], Positions[0]};
+    Primitive.pLocalBounds = &Point;
+    RadientMeshCreateInfo CI;
+    CI.VertexData     = {Layout, &Buffer, 2};
+    CI.pPrimitives    = &Primitive;
+    CI.PrimitiveCount = 1;
+    RefCntAutoPtr<IRadientMeshAsset> Supplied;
+    ASSERT_EQ(Manager->CreateMesh(*Pool, CI, &Supplied), RADIENT_STATUS_PENDING);
+    DrainThreadPool(*Pool);
+    ASSERT_EQ(Manager->GetLoadStatus(Supplied), RADIENT_STATUS_OK);
+    EXPECT_EQ(Supplied->GetDesc().LocalBounds, Point);
+
+    Primitive.pLocalBounds = nullptr;
+    RefCntAutoPtr<IRadientMeshAsset> Scanned;
+    ASSERT_EQ(Manager->CreateMesh(*Pool, CI, &Scanned), RADIENT_STATUS_PENDING);
+    DrainThreadPool(*Pool);
+    EXPECT_EQ(Manager->GetLoadStatus(Scanned), RADIENT_STATUS_INVALID_DATA);
+    EXPECT_EQ(Scanned->GetDesc().PrimitiveCount, 0u);
+}
+
 TEST(RadientMeshAssetManagerTest, CreatesNonIndexedMeshWithoutIndexData)
 {
     RefCntAutoPtr<IThreadPool>       pThreadPool  = CreateThreadPool(ThreadPoolCreateInfo{0});
@@ -1409,4 +1639,43 @@ TEST(RadientMeshAssetManagerTest, CreatesNonIndexedMeshWithoutIndexData)
     EXPECT_FALSE(Result.pMesh->Primitives[0].IsIndexed);
     EXPECT_EQ(Result.pMesh->Primitives[0].FirstElement, 1u);
     EXPECT_EQ(Result.pMesh->Primitives[0].ElementCount, 2u);
+}
+
+
+TEST(RadientMeshAssetManagerTest, MeshViewCacheIncludesMaterialReferenceContext)
+{
+    auto                Pool            = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto                MeshManager     = RadientMeshAssetManager::Create({});
+    auto                MaterialManager = RadientMaterialAssetManager::Create();
+    auto                Material        = CreateDefaultMaterial(*MaterialManager);
+    MeshGeometryHandles Geometry;
+    const auto          GeometryStatus = CreateMeshGeometryData(*MeshManager, *Pool, MakeMeshSources(), Geometry);
+    DrainThreadPool(*Pool);
+    ASSERT_TRUE(IsAcceptedOrMissingGPU(GeometryStatus));
+    const RadientMeshGeometryData    GeometryData = MakeGeometryData(Geometry);
+    const std::array<const char*, 6> Bases{"scene:first", "scene:second", "scene:first", "scene:first", nullptr, ""};
+    // Equal complete references reuse the first payload; different context must
+    // retain the requested material. Null and empty bases are equivalent.
+    const std::array<size_t, 6>                         FirstMatch{0, 1, 0, 0, 4, 4};
+    std::array<RefCntAutoPtr<IRadientMaterialAsset>, 6> Materials;
+    std::array<RefCntAutoPtr<IRadientMeshAsset>, 6>     Meshes;
+    for (size_t Index = 0; Index < Meshes.size(); ++Index)
+    {
+        SCOPED_TRACE(Index);
+        Materials[Index] = RefCntAutoPtr<IRadientMaterialAsset>{MakeNewRCObj<ContextualMaterial>()(Material, Bases[Index])};
+        RadientMeshPrimitiveCreateInfo Primitive{};
+        const auto                     View = MakeMeshView(Primitive);
+        Primitive.pMaterial                 = Materials[Index];
+        const auto Status                   = MeshManager->CreateMeshView(*Pool, &GeometryData, 1, View, &Meshes[Index]);
+        DrainThreadPool(*Pool);
+        ASSERT_TRUE(IsAcceptedOrMissingGPU(Status));
+        ASSERT_NE(Meshes[Index], nullptr);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Meshes[Index]), RADIENT_STATUS_OK);
+        ASSERT_EQ(Meshes[Index]->GetDesc().PrimitiveCount, 1u);
+        EXPECT_EQ(Meshes[Index]->GetDesc().pPrimitives[0].pMaterial, Materials[FirstMatch[Index]].RawPtr());
+        for (size_t Other = 0; Other < Index; ++Other)
+            EXPECT_EQ(RadientMeshAssetManager::GetMeshPayload(Meshes[Index]) == RadientMeshAssetManager::GetMeshPayload(Meshes[Other]),
+                      Materials[Index]->GetReference() == Materials[Other]->GetReference());
+    }
+    Pool->StopThreads();
 }

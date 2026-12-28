@@ -24,7 +24,9 @@
  *  of the possibility of such damages.
  */
 
+#include "RadientAnimation.h"
 #include "RadientSceneAssetImporter.hpp"
+#include "RadientStandardMaterialParameters.h"
 #include "RadientTypesX.hpp"
 #include "Assets/RadientAssetManagerImpl.hpp"
 #include "RadientAssetTestHelpers.hpp"
@@ -154,7 +156,7 @@ public:
         if (RADIENT_FAILED(Status))
             return Status;
         RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-        Status = Context.pAssetManager->CreateMaterial(pDefinition, &pMaterial);
+        Status = Context.pAssetManager->CreateMaterial({pDefinition}, &pMaterial);
         if (RADIENT_FAILED(Status))
             return Status;
 
@@ -247,6 +249,53 @@ protected:
     RefCntAutoPtr<IRadientAssetManager>     pManager;
 };
 
+TEST_F(RadientSceneAssetImporterTest, SharedDefaultMaterialIsReadOnly)
+{
+    RefCntAutoPtr<IRadientMaterialAsset> pDefault;
+    auto                                 pImporter = Register("default-material");
+    pImporter->OnImport                            = [&pDefault](const RadientSceneAssetImportContext& Context, RadientImport::ImportedDocument&) {
+        pDefault = Context.pDefaultMaterial;
+        return RADIENT_STATUS_OK;
+    };
+    auto pScene = Load();
+    ASSERT_EQ(Testing::WaitForAssetLoad(pScene, *pThreadPool), RADIENT_STATUS_OK);
+    ASSERT_NE(pDefault, nullptr);
+    EXPECT_TRUE(pDefault->IsReadOnly());
+    const Uint64 Version = pDefault->GetVersion();
+
+    RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+    EXPECT_EQ(pDefault->CreateWriter(nullptr), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pDefault->CreateWriter(&pWriter), RADIENT_STATUS_INVALID_OPERATION);
+    ASSERT_EQ(pWriter, nullptr);
+    RefCntAutoPtr<IRadientAnimationDestination> pDestination{pDefault, IID_RadientAnimationDestination};
+    EXPECT_EQ(pDestination, nullptr);
+
+    IRadientMaterialDefinitionAsset* pDefinition = pDefault->GetDefinition();
+    ASSERT_NE(pDefinition, nullptr);
+    RadientMaterialParameterHandle Handle{};
+    ASSERT_EQ(pDefinition->FindParameter(RadientStandardMaterialRoughnessFactorName, &Handle), RADIENT_STATUS_OK);
+    Float32 Original = 0;
+    ASSERT_EQ(pDefault->GetParameter(Handle, &Original, sizeof(Original)), RADIENT_STATUS_OK);
+
+    // Read-only access belongs to the instance, even when the definition is shared.
+    RefCntAutoPtr<IRadientMaterialAsset> pEditable;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pEditable), RADIENT_STATUS_OK);
+    ASSERT_NE(pEditable, nullptr);
+    EXPECT_FALSE(pEditable->IsReadOnly());
+    RefCntAutoPtr<IRadientAnimationDestination> pEditableDestination{pEditable, IID_RadientAnimationDestination};
+    EXPECT_NE(pEditableDestination, nullptr);
+    ASSERT_EQ(pEditable->CreateWriter(&pWriter), RADIENT_STATUS_OK);
+    const Float32 Updated = Original == 0.f ? 1.f : 0.f;
+    ASSERT_EQ(pWriter->SetParameter(Handle, Updated), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    Float32 Value = 0;
+    ASSERT_EQ(pEditable->GetParameter(Handle, &Value, sizeof(Value)), RADIENT_STATUS_OK);
+    EXPECT_EQ(Value, Updated);
+    ASSERT_EQ(pDefault->GetParameter(Handle, &Value, sizeof(Value)), RADIENT_STATUS_OK);
+    EXPECT_EQ(Value, Original);
+    EXPECT_EQ(pDefault->GetVersion(), Version);
+}
+
 TEST_F(RadientSceneAssetImporterTest, ImportsThroughPublicServicesAndWaitsForPendingMeshDependencies)
 {
     RefCntAutoPtr<TestSceneAssetImporter> pImporter = Register("triangle");
@@ -287,6 +336,159 @@ TEST_F(RadientSceneAssetImporterTest, ImportsThroughPublicServicesAndWaitsForPen
     EXPECT_EQ(pImporter->WeakServices.Lock(), nullptr);
 }
 
+TEST_F(RadientSceneAssetImporterTest, GetMeshes)
+{
+    auto pImporter      = Register("meshes");
+    pImporter->OnImport = [](const RadientSceneAssetImportContext& Context, RadientImport::ImportedDocument& Document) {
+        RefCntAutoPtr<TestSceneAssetImporter> pTriangle{MakeNewRCObj<TestSceneAssetImporter>()("triangle")};
+        pTriangle->CreateTriangle = true;
+        RadientImport::ImportedDocument Other;
+        for (auto* pDocument : {&Document, &Other})
+        {
+            const RADIENT_STATUS Status = pTriangle->Import(Context, *pDocument);
+            if (Status != RADIENT_STATUS_OK)
+                return Status;
+        }
+
+        // Two nodes share the first mesh. Only the catalog references the second.
+        Document.Nodes.emplace_back();
+        Document.Nodes[1].pMesh = Document.Nodes[0].pMesh;
+        Document.Scenes[0].RootNodes.push_back(1);
+        Document.Meshes = {{}, Document.Meshes[0], {}, Other.Meshes[0], {}};
+        return RADIENT_STATUS_OK;
+    };
+
+    auto pScene = Load();
+    ASSERT_NE(pScene, nullptr);
+    IRadientMeshAsset* Meshes[2]{};
+    Uint32             Written = 42;
+    EXPECT_EQ(pScene->GetDesc().MeshCount, 0u);
+    EXPECT_EQ(pScene->GetMeshes(0, 2, Meshes, Written), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Written, 0u);
+    ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+    EXPECT_EQ(pScene->GetDesc().MeshCount, 0u);
+    EXPECT_EQ(pScene->GetMeshes(0, 2, Meshes, Written), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(Testing::WaitForAssetLoad(pScene, *pThreadPool), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->GetDesc().MeshCount, 2u);
+    ASSERT_EQ(pScene->GetMeshes(0, 2, Meshes, Written), RADIENT_STATUS_OK);
+    ASSERT_EQ(Written, 2u);
+    ASSERT_NE(Meshes[0], nullptr);
+    ASSERT_NE(Meshes[1], nullptr);
+    EXPECT_NE(Meshes[0], Meshes[1]);
+    const auto* pDocument = RadientAssetManagerImpl::GetImportedScene(pScene);
+    ASSERT_NE(pDocument, nullptr);
+    EXPECT_EQ(pDocument->Nodes[0].pMesh, Meshes[0]);
+    EXPECT_EQ(pDocument->Nodes[1].pMesh, Meshes[0]);
+
+    IRadientMeshAsset* Page[2]{};
+    ASSERT_EQ(pScene->GetMeshes(0, 1, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 1u);
+    EXPECT_EQ(Page[0], Meshes[0]);
+    EXPECT_EQ(Page[1], nullptr);
+    ASSERT_EQ(pScene->GetMeshes(1, 2, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 1u);
+    EXPECT_EQ(Page[0], Meshes[1]);
+    EXPECT_EQ(Page[1], nullptr);
+    EXPECT_EQ(pScene->GetMeshes(~0u, 2, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    EXPECT_EQ(Page[0], Meshes[1]);
+    EXPECT_EQ(pScene->GetMeshes(0, 0, nullptr, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    Written = 42;
+    EXPECT_EQ(pScene->GetMeshes(0, 1, nullptr, Written), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(Written, 0u);
+}
+
+TEST_F(RadientSceneAssetImporterTest, GetMaterialsPreservesImporterSlots)
+{
+    auto pImporter      = Register("materials");
+    pImporter->OnImport = [](const RadientSceneAssetImportContext& Context, RadientImport::ImportedDocument& Document) {
+        RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+        RADIENT_STATUS                                 Status = Context.pAssetManager->CreateStandardMaterialDefinition({}, &pDefinition);
+        if (RADIENT_FAILED(Status))
+            return Status;
+        Document.Materials.resize(5);
+        for (Uint32 Slot : {1u, 3u})
+        {
+            Status = Context.pAssetManager->CreateMaterial({pDefinition}, &Document.Materials[Slot]);
+            if (RADIENT_FAILED(Status))
+                return Status;
+        }
+        return RADIENT_STATUS_OK;
+    };
+
+    auto pScene = Load();
+    ASSERT_NE(pScene, nullptr);
+    IRadientMaterialAsset* Page[2]{};
+    Uint32                 Written = 42;
+    EXPECT_EQ(pScene->GetDesc().MaterialCount, 0u);
+    EXPECT_EQ(pScene->GetMaterials(0, 2, Page, Written), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Written, 0u);
+    ASSERT_EQ(Testing::WaitForAssetLoad(pScene, *pThreadPool), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->GetDesc().MaterialCount, 2u);
+
+    // Animation targets still address the original slots, including gaps.
+    const auto* pDocument = RadientAssetManagerImpl::GetImportedScene(pScene);
+    ASSERT_NE(pDocument, nullptr);
+    ASSERT_EQ(pDocument->Materials.size(), 5u);
+    ASSERT_NE(pDocument->Materials[1], nullptr);
+    ASSERT_NE(pDocument->Materials[3], nullptr);
+    ASSERT_NE(pDocument->Materials[1], pDocument->Materials[3]);
+
+    ASSERT_EQ(pScene->GetMaterials(0, 1, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 1u);
+    EXPECT_EQ(Page[0], pDocument->Materials[1].RawPtr());
+    EXPECT_EQ(Page[1], nullptr);
+    ASSERT_EQ(pScene->GetMaterials(1, 2, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 1u);
+    EXPECT_EQ(Page[0], pDocument->Materials[3].RawPtr());
+    EXPECT_EQ(Page[1], nullptr);
+    EXPECT_EQ(pScene->GetMaterials(~0u, 2, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    EXPECT_EQ(Page[0], pDocument->Materials[3].RawPtr());
+    EXPECT_EQ(pScene->GetMaterials(0, 0, nullptr, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    Written = 42;
+    EXPECT_EQ(pScene->GetMaterials(0, 1, nullptr, Written), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(Written, 0u);
+}
+
+TEST_F(RadientSceneAssetImporterTest, GetTexturesSkipsEmptySlotsAndKeepsUnusedTextures)
+{
+    auto pImporter      = Register("textures");
+    pImporter->OnImport = [](const RadientSceneAssetImportContext&, RadientImport::ImportedDocument& Document) {
+        Document.Textures = {{}, MakeTestTextureAsset("first.png"), {}, MakeTestTextureAsset("second.png"), {}};
+        return RADIENT_STATUS_OK;
+    };
+
+    auto pScene = Load();
+    ASSERT_NE(pScene, nullptr);
+    IRadientTextureAsset* Page[2]{};
+    Uint32                Written = 42;
+    EXPECT_EQ(pScene->GetDesc().TextureCount, 0u);
+    EXPECT_EQ(pScene->GetTextures(0, 2, Page, Written), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Written, 0u);
+    ASSERT_EQ(Testing::WaitForAssetLoad(pScene, *pThreadPool), RADIENT_STATUS_OK);
+    ASSERT_EQ(pScene->GetDesc().TextureCount, 2u);
+    ASSERT_EQ(pScene->GetTextures(0, 1, Page, Written), RADIENT_STATUS_OK);
+    ASSERT_EQ(Written, 1u);
+    ASSERT_NE(Page[0], nullptr);
+    EXPECT_STREQ(Page[0]->GetReference().URI, "first.png");
+    EXPECT_EQ(Page[1], nullptr);
+    ASSERT_EQ(pScene->GetTextures(1, 2, Page, Written), RADIENT_STATUS_OK);
+    ASSERT_EQ(Written, 1u);
+    ASSERT_NE(Page[0], nullptr);
+    EXPECT_STREQ(Page[0]->GetReference().URI, "second.png");
+    EXPECT_EQ(Page[1], nullptr);
+    EXPECT_EQ(pScene->GetTextures(~0u, 2, Page, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    EXPECT_EQ(pScene->GetTextures(0, 0, nullptr, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    Written = 42;
+    EXPECT_EQ(pScene->GetTextures(0, 1, nullptr, Written), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(Written, 0u);
+}
+
 TEST_F(RadientSceneAssetImporterTest, SelectsFirstMatchAndAllowsExplicitImporterOverride)
 {
     RefCntAutoPtr<TestSceneAssetImporter> pFirst     = Register("first");
@@ -297,6 +499,16 @@ TEST_F(RadientSceneAssetImporterTest, SelectsFirstMatchAndAllowsExplicitImporter
     EXPECT_EQ(pSecond->ProbeCount.load(), 1u);
     EXPECT_EQ(pFirst->ImportCount, 1u);
     EXPECT_EQ(pSecond->ImportCount, 0u);
+
+    IRadientMeshAsset* pMesh   = nullptr;
+    Uint32             Written = 42;
+    EXPECT_EQ(pAutomatic->GetDesc().MeshCount, 0u);
+    EXPECT_EQ(pAutomatic->GetMeshes(0, 1, &pMesh, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
+    IRadientMaterialAsset* pMaterial = nullptr;
+    EXPECT_EQ(pAutomatic->GetDesc().MaterialCount, 0u);
+    EXPECT_EQ(pAutomatic->GetMaterials(0, 1, &pMaterial, Written), RADIENT_STATUS_OK);
+    EXPECT_EQ(Written, 0u);
 
     pSecond->Matches = False;
     RadientSceneLoadInfo LoadInfo;
@@ -550,6 +762,21 @@ TEST_F(RadientSceneAssetImporterTest, DoesNotPublishFailedOrIncompleteDocuments)
             EXPECT_EQ(Testing::WaitForAssetLoad(pScene, *pThreadPool), RADIENT_STATUS_FAILED);
             EXPECT_EQ(GetRadientAssetLoadStatus(pScene), RADIENT_STATUS_FAILED);
         }
+        IRadientMeshAsset* pMesh   = nullptr;
+        Uint32             Written = 42;
+        EXPECT_EQ(pScene->GetDesc().MeshCount, 0u);
+        EXPECT_EQ(pScene->GetMeshes(0, 1, &pMesh, Written), GetRadientAssetLoadStatus(pScene));
+        EXPECT_EQ(Written, 0u);
+        IRadientMaterialAsset* pMaterial = nullptr;
+        Written                          = 42;
+        EXPECT_EQ(pScene->GetDesc().MaterialCount, 0u);
+        EXPECT_EQ(pScene->GetMaterials(0, 1, &pMaterial, Written), GetRadientAssetLoadStatus(pScene));
+        EXPECT_EQ(Written, 0u);
+        IRadientTextureAsset* pTexture = nullptr;
+        Written                        = 42;
+        EXPECT_EQ(pScene->GetDesc().TextureCount, 0u);
+        EXPECT_EQ(pScene->GetTextures(0, 1, &pTexture, Written), GetRadientAssetLoadStatus(pScene));
+        EXPECT_EQ(Written, 0u);
         EXPECT_EQ(RadientAssetManagerImpl::GetImportedScene(pScene), nullptr);
         EXPECT_EQ(pImporter->WeakSource.Lock(), nullptr);
         EXPECT_EQ(pImporter->WeakServices.Lock(), nullptr);
@@ -776,7 +1003,7 @@ TEST_F(RadientConcurrentSceneAssetImporterTest, ImportsDistinctSourcesConcurrent
         if (RADIENT_FAILED(Status))
             return Status;
         RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-        Status = Context.pAssetManager->CreateMaterial(pDefinition, &pMaterial);
+        Status = Context.pAssetManager->CreateMaterial({pDefinition}, &pMaterial);
         if (RADIENT_FAILED(Status))
             return Status;
         Document.Materials.push_back(pMaterial);

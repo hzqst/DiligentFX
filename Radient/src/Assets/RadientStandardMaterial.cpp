@@ -28,6 +28,7 @@
 
 #include "Assets/RadientMaterialAssetManager.hpp"
 #include "Assets/RadientMaterialDefinitionImpl.hpp"
+#include "Render/RadientMaterialFeatures.hpp"
 
 #include "DebugUtilities.hpp"
 #include "GLTFLoader.hpp"
@@ -121,6 +122,7 @@ struct StandardMaterialParameters
         Uint32 DiffuseFactor               = InvalidParameterIndex;
         Uint32 MetallicFactor              = InvalidParameterIndex;
         Uint32 RoughnessFactor             = InvalidParameterIndex;
+        Uint32 IOR                         = InvalidParameterIndex;
         Uint32 SpecularFactor              = InvalidParameterIndex;
         Uint32 GlossinessFactor            = InvalidParameterIndex;
         Uint32 EmissiveFactor              = InvalidParameterIndex;
@@ -140,7 +142,6 @@ struct StandardMaterialParameters
         Uint32 IridescenceThicknessMinimum = InvalidParameterIndex;
         Uint32 IridescenceThicknessMaximum = InvalidParameterIndex;
         Uint32 TransmissionFactor          = InvalidParameterIndex;
-        Uint32 IOR                         = InvalidParameterIndex;
         Uint32 ThicknessFactor             = InvalidParameterIndex;
         Uint32 AttenuationColor            = InvalidParameterIndex;
         Uint32 AttenuationDistance         = InvalidParameterIndex;
@@ -233,6 +234,8 @@ StandardMaterialParameters BuildStandardMaterialParameters(const RadientStandard
                 AddStandardMaterialValueParameter(Parameters, RadientStandardMaterialMetallicFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT, &DefaultOne);
             Result.ShaderIndices.RoughnessFactor =
                 AddStandardMaterialValueParameter(Parameters, RadientStandardMaterialRoughnessFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT, &DefaultOne);
+            Result.ShaderIndices.IOR =
+                AddStandardMaterialValueParameter(Parameters, RadientStandardMaterialIORName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT, &DefaultIOR);
             break;
 
         case RADIENT_SURFACE_SHADING_MODEL_SPECULAR_GLOSSINESS:
@@ -296,7 +299,6 @@ StandardMaterialParameters BuildStandardMaterialParameters(const RadientStandard
         if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION))
         {
             Result.ShaderIndices.TransmissionFactor = AddStandardMaterialValueParameter(Parameters, RadientStandardMaterialTransmissionFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT, &DefaultZero);
-            Result.ShaderIndices.IOR                = AddStandardMaterialValueParameter(Parameters, RadientStandardMaterialIORName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT, &DefaultIOR);
         }
         if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_VOLUME))
         {
@@ -474,6 +476,10 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
 {
     using Material = GLTF::Material;
 
+    // Keep the definition's complete parameter set and original indices. Only
+    // shader packing is restricted to the same capabilities as the renderer.
+    const PBR_Renderer::PSO_FLAGS PSOFlags = GetStandardMaterialPSOFlags(CreateInfo) & RadientMaterialPSOFlags;
+
     const StandardMaterialParameters::ShaderParameterIndices& Indices = MaterialParameters.ShaderIndices;
 
     static const Material::ShaderAttribs        DefaultBasicAttribs{};
@@ -485,7 +491,7 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
     Layout.Initializations.reserve(16 + PBR_Renderer::TEXTURE_ATTRIB_ID_COUNT * 2);
 
     AddInitialization(Layout, DefaultBasicAttribs.NormalScale, offsetof(Material::ShaderAttribs, NormalScale));
-    AddInitialization(Layout, DefaultBasicAttribs.SpecularFactor, offsetof(Material::ShaderAttribs, SpecularFactor));
+    AddInitialization(Layout, DefaultBasicAttribs.IOR, offsetof(Material::ShaderAttribs, IOR));
     AddInitialization(Layout, DefaultBasicAttribs.ClearcoatNormalScale, offsetof(Material::ShaderAttribs, ClearcoatNormalScale));
     AddInitialization(Layout, GetStandardMaterialWorkflow(CreateInfo.ShadingModel),
                       offsetof(Material::ShaderAttribs, Workflow));
@@ -522,7 +528,9 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
                             offsetof(Material::ShaderAttribs, MetallicFactor));
         AddParameterPacking(Layout, Indices.RoughnessFactor,
                             offsetof(Material::ShaderAttribs, RoughnessFactor));
-        if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_CLEAR_COAT))
+        AddParameterPacking(Layout, Indices.IOR,
+                            offsetof(Material::ShaderAttribs, IOR));
+        if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_CLEAR_COAT) != 0)
         {
             AddParameterPacking(Layout, Indices.ClearCoatFactor,
                                 offsetof(Material::ShaderAttribs, ClearcoatFactor));
@@ -537,11 +545,11 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
         AddParameterPacking(Layout, Indices.SpecularFactor,
                             offsetof(Material::ShaderAttribs, SpecularFactor));
         AddParameterPacking(Layout, Indices.GlossinessFactor,
-                            offsetof(Material::ShaderAttribs, RoughnessFactor));
+                            offsetof(Material::ShaderAttribs, GlossinessFactor));
     }
 
     Uint32 Offset = sizeof(Material::ShaderAttribs);
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SHEEN))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_SHEEN) != 0)
     {
         AddParameterPacking(Layout, Indices.SheenColorFactor,
                             Offset + offsetof(Material::SheenShaderAttribs, ColorFactor));
@@ -549,7 +557,7 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
                             Offset + offsetof(Material::SheenShaderAttribs, RoughnessFactor));
         Offset += sizeof(Material::SheenShaderAttribs);
     }
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SPECULAR))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_SPECULAR) != 0)
     {
         AddParameterPacking(Layout, Indices.SpecularColorFactor,
                             Offset + offsetof(Material::SpecularShaderAttribs, ColorFactor));
@@ -557,7 +565,7 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
                             Offset + offsetof(Material::SpecularShaderAttribs, Factor));
         Offset += sizeof(Material::SpecularShaderAttribs);
     }
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_ANISOTROPY))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_ANISOTROPY) != 0)
     {
         AddParameterPacking(Layout, Indices.AnisotropyStrength,
                             Offset + offsetof(Material::AnisotropyShaderAttribs, Strength));
@@ -565,7 +573,7 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
                             Offset + offsetof(Material::AnisotropyShaderAttribs, Rotation));
         Offset += sizeof(Material::AnisotropyShaderAttribs);
     }
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_IRIDESCENCE))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_IRIDESCENCE) != 0)
     {
         AddParameterPacking(Layout, Indices.IridescenceFactor,
                             Offset + offsetof(Material::IridescenceShaderAttribs, Factor));
@@ -577,15 +585,13 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
                             Offset + offsetof(Material::IridescenceShaderAttribs, ThicknessMaximum));
         Offset += sizeof(Material::IridescenceShaderAttribs);
     }
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_TRANSMISSION) != 0)
     {
         AddParameterPacking(Layout, Indices.TransmissionFactor,
                             Offset + offsetof(Material::TransmissionShaderAttribs, Factor));
-        AddParameterPacking(Layout, Indices.IOR,
-                            Offset + offsetof(Material::TransmissionShaderAttribs, IOR));
         Offset += sizeof(Material::TransmissionShaderAttribs);
     }
-    if (HasStandardMaterialFeature(CreateInfo.Features, RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_VOLUME))
+    if ((PSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_VOLUME) != 0)
     {
         AddParameterPacking(Layout, Indices.AttenuationColor,
                             Offset + offsetof(Material::VolumeShaderAttribs, AttenuationColor));
@@ -597,7 +603,7 @@ StandardMaterialShaderDataLayout BuildStandardMaterialShaderDataLayout(
     }
 
     PBR_Renderer::ProcessTexturAttribs(
-        GetStandardMaterialPSOFlags(CreateInfo),
+        PSOFlags,
         [&](int, PBR_Renderer::TEXTURE_ATTRIB_ID AttribId) {
             AddInitialization(Layout, DefaultTextureAttribs.UVScaleAndRotation,
                               Offset + offsetof(Material::TextureShaderAttribs, UVScaleAndRotation));
@@ -683,4 +689,115 @@ RADIENT_STATUS RadientMaterialAssetManager::CreateStandardMaterialDefinition(con
     }
 }
 
+RADIENT_STATUS SetStandardMaterialTextureParameters(
+    const IRadientMaterialDefinitionAsset&              Definition,
+    IRadientMaterialWriter&                             Writer,
+    const RadientStandardMaterialTextureParameterNames& Names,
+    const RadientStandardMaterialTextureParameters&     Parameters)
+{
+    RadientMaterialParameterHandle Texture;
+    RadientMaterialParameterHandle UVSelector;
+    RadientMaterialParameterHandle UVScale;
+    RadientMaterialParameterHandle UVRotation;
+    RadientMaterialParameterHandle UVBias;
+    RadientMaterialParameterHandle WrapU;
+    RadientMaterialParameterHandle WrapV;
+
+    RADIENT_STATUS Status = Definition.FindParameter(Names.Texture, &Texture);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.UVSelector, &UVSelector);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.UVScale, &UVScale);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.UVRotation, &UVRotation);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.UVBias, &UVBias);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.WrapU, &WrapU);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+    Status = Definition.FindParameter(Names.WrapV, &WrapV);
+    if (Status != RADIENT_STATUS_OK)
+        return Status;
+
+    const auto HasExpectedType = [&](RadientMaterialParameterHandle  Handle,
+                                     RADIENT_MATERIAL_PARAMETER_TYPE Type) {
+        const RadientMaterialParameterDesc& Desc = Definition.GetParameterDesc(Handle.Index);
+        return Desc.Type == Type && Desc.ArraySize == 1;
+    };
+    if (!HasExpectedType(Texture, RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE) ||
+        !HasExpectedType(UVSelector, RADIENT_MATERIAL_PARAMETER_TYPE_INT) ||
+        !HasExpectedType(UVScale, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT2) ||
+        !HasExpectedType(UVRotation, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT) ||
+        !HasExpectedType(UVBias, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT2) ||
+        !HasExpectedType(WrapU, RADIENT_MATERIAL_PARAMETER_TYPE_UINT) ||
+        !HasExpectedType(WrapV, RADIENT_MATERIAL_PARAMETER_TYPE_UINT))
+    {
+        return RADIENT_STATUS_INVALID_DATA;
+    }
+
+    bool Changed = false;
+
+    IRadientTextureAsset* const pTexture = Parameters.pTexture != nullptr ?
+        Parameters.pTexture :
+        Definition.GetParameterDesc(Texture.Index).pDefaultTexture;
+
+    Status = Writer.SetTexture(Texture, 0, pTexture);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(UVSelector, Parameters.UVSelector);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(UVScale, Parameters.UVScale);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(UVRotation, Parameters.UVRotation);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(UVBias, Parameters.UVBias);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(WrapU, Parameters.WrapU);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    Status = Writer.SetParameter(WrapV, Parameters.WrapV);
+    if (RADIENT_FAILED(Status))
+        return Status;
+    Changed |= Status == RADIENT_STATUS_OK;
+
+    return Changed ? RADIENT_STATUS_OK : RADIENT_STATUS_NO_CHANGE;
+}
+
 } // namespace Diligent
+
+extern "C"
+{
+    Diligent::RADIENT_STATUS Diligent_SetStandardMaterialTextureParameters(
+        const Diligent::IRadientMaterialDefinitionAsset*              pDefinition,
+        Diligent::IRadientMaterialWriter*                             pWriter,
+        const Diligent::RadientStandardMaterialTextureParameterNames* pNames,
+        const Diligent::RadientStandardMaterialTextureParameters*     pParameters)
+    {
+        if (pDefinition == nullptr || pWriter == nullptr || pNames == nullptr || pParameters == nullptr)
+            return Diligent::RADIENT_STATUS_INVALID_ARGUMENT;
+
+        return Diligent::SetStandardMaterialTextureParameters(*pDefinition, *pWriter, *pNames, *pParameters);
+    }
+}

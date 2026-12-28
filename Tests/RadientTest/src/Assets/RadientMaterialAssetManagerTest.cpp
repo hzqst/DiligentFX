@@ -24,14 +24,18 @@
  *  of the possibility of such damages.
  */
 
+#include "Assets/RadientAssetManagerImpl.hpp"
+#include "Assets/RadientAssetStatus.hpp"
 #include "Assets/RadientMaterialAssetManager.hpp"
 #include "Assets/RadientMaterialStorage.hpp"
 #include "Assets/RadientTextureAssetManager.hpp"
 
+#include "RadientAnimation.h"
 #include "RadientMaterialTestHelpers.hpp"
 #include "RadientStandardMaterialParameters.h"
 #include "RadientTestAssetHelpers.hpp"
 #include "RadientTypesX.hpp"
+#include "ObjectBase.hpp"
 #include "TestingEnvironment.hpp"
 #include "ThreadPool.hpp"
 #include "ThreadSignal.hpp"
@@ -40,6 +44,9 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
+#include <future>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -284,6 +291,24 @@ TEST(RadientMaterialAssetManagerTest, CreateMaterial)
     ASSERT_NE(pSecondMaterial, nullptr);
     EXPECT_NE(pSecondMaterial, pMaterial);
     EXPECT_EQ(pSecondMaterial->GetDefinition(), pMaterial->GetDefinition());
+}
+
+TEST(RadientMaterialAssetManagerTest, MaterialOwnsItsNameIndependentlyOfDefinition)
+{
+    auto Manager = RadientMaterialAssetManager::Create();
+    ASSERT_NE(Manager, nullptr);
+    auto Unnamed = CreateTestMaterial(*Manager);
+    ASSERT_NE(Unnamed, nullptr);
+    EXPECT_EQ(Unnamed->GetName(), nullptr);
+
+    RefCntAutoPtr<IRadientMaterialAsset> Named;
+    char                                 Name[] = "Brushed steel";
+    ASSERT_EQ(Manager->CreateMaterial({Unnamed->GetDefinition(), Name}, &Named), RADIENT_STATUS_OK);
+    Name[0] = 'X';
+    ASSERT_NE(Named, nullptr);
+    EXPECT_STREQ(Named->GetName(), "Brushed steel");
+    EXPECT_EQ(Named->GetDefinition(), Unnamed->GetDefinition());
+    EXPECT_EQ(Unnamed->GetName(), nullptr);
 }
 
 TEST(RadientMaterialAssetManagerTest, MaterialsFromCachedDefinitionHaveDistinctIdentity)
@@ -592,7 +617,7 @@ TEST(RadientMaterialAssetManagerTest, CreateMaterialPreservesGenericTextureLayou
     RadientMaterialAssetManagerSharedPtr pMaterialManager = RadientMaterialAssetManager::Create();
     ASSERT_NE(pMaterialManager, nullptr);
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pMaterialManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty()),
+    ASSERT_EQ(pMaterialManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty()),
               RADIENT_STATUS_OK);
 
     EXPECT_EQ(pMaterial->GetDefinition(), pDefinition);
@@ -664,6 +689,7 @@ TEST(RadientMaterialAssetManagerTest, CreateMaterialStoresUsedTextures)
     EXPECT_EQ(GetMaterialParameter<Int32>(*pMaterialWithoutTextures, RadientStandardMaterialEmissiveTextureUVSelectorName), -1);
 }
 
+// Invalid creation arguments must leave the material and any requested writer empty.
 TEST(RadientMaterialAssetManagerTest, CreateMaterialRejectsInvalidArguments)
 {
     RadientMaterialAssetManagerSharedPtr pMaterialManager = RadientMaterialAssetManager::Create();
@@ -674,10 +700,19 @@ TEST(RadientMaterialAssetManagerTest, CreateMaterialRejectsInvalidArguments)
     ASSERT_NE(pExistingMaterial, nullptr);
     IRadientMaterialDefinitionAsset* const pDefinition = pExistingMaterial->GetDefinition();
     ASSERT_NE(pDefinition, nullptr);
-    EXPECT_EQ(pMaterialManager->CreateMaterial(pDefinition, nullptr), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pMaterialManager->CreateMaterial({pDefinition}, nullptr), RADIENT_STATUS_INVALID_ARGUMENT);
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    EXPECT_EQ(pMaterialManager->CreateMaterial(nullptr, &pMaterial), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pMaterialManager->CreateMaterial({}, &pMaterial), RADIENT_STATUS_INVALID_ARGUMENT);
     EXPECT_EQ(pMaterial, nullptr);
+
+    RefCntAutoPtr<IRadientMaterialWriter> pInitialWriter;
+    EXPECT_EQ(pMaterialManager->CreateMaterial({pDefinition}, nullptr, nullptr, &pInitialWriter, /*ReadOnly=*/true),
+              RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pInitialWriter, nullptr);
+    EXPECT_EQ(pMaterialManager->CreateMaterial({}, &pMaterial, nullptr, &pInitialWriter, /*ReadOnly=*/true),
+              RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(pMaterial, nullptr);
+    EXPECT_EQ(pInitialWriter, nullptr);
 }
 
 TEST(RadientMaterialAssetManagerTest, MaterialHandleMayOutliveManager)
@@ -704,6 +739,229 @@ TEST(RadientMaterialAssetManagerTest, MaterialHandleMayOutliveManager)
     const RadientMaterialAssetView MaterialView = RadientMaterialAssetManager::GetMaterialView(pMaterial);
     ASSERT_TRUE(MaterialView);
     EXPECT_EQ(MaterialView.pMaterial, pMaterial);
+}
+
+struct TestMaterialDependency final : ObjectBase<IRadientAssetDependency>
+{
+    using TBase = ObjectBase<IRadientAssetDependency>;
+    using TBase::TBase;
+    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientAssetDependency, TBase)
+
+    std::atomic<RADIENT_STATUS> InputStatus{RADIENT_STATUS_OK};
+    std::atomic<RADIENT_STATUS> ProducerStatus{RADIENT_STATUS_PENDING};
+    mutable std::atomic<Uint32> Queries{0};
+
+    RADIENT_STATUS DILIGENT_CALL_TYPE GetStatus() const noexcept override
+    {
+        ++Queries;
+        return CombineDependencyStatus(InputStatus.load(), ProducerStatus.load());
+    }
+};
+
+template <typename DefinitionDescType>
+RefCntAutoPtr<IRadientMaterialDefinitionAsset> CreateSingleParameterDefinition(const RadientMaterialParameterDesc& Parameter)
+{
+    DefinitionDescType Desc;
+    Desc.pParameters    = &Parameter;
+    Desc.ParameterCount = 1;
+    RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+    EXPECT_EQ(RadientMaterialAssetManager::CreateDefinition(Desc, &pDefinition), RADIENT_STATUS_OK);
+    return pDefinition;
+}
+
+void ExpectMaterialEditAccess(IRadientMaterialAsset& Material, bool Editable)
+{
+    EXPECT_EQ(Material.IsReadOnly(), !Editable);
+    RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+    EXPECT_EQ(Material.CreateWriter(&pWriter), Editable ? RADIENT_STATUS_OK : RADIENT_STATUS_INVALID_OPERATION);
+    EXPECT_EQ(pWriter != nullptr, Editable);
+    RefCntAutoPtr<IRadientAnimationDestination> pDestination{&Material, IID_RadientAnimationDestination};
+    EXPECT_EQ(pDestination != nullptr, Editable);
+}
+
+// An untextured material stays editable while it waits, then caches the producer's result.
+TEST(RadientMaterialAssetManagerTest, ExternalDependencyGatesUntexturedMaterial)
+{
+    const RefCntAutoPtr<RadientAssetManagerImpl> pManager = RadientAssetManagerImpl::Create({});
+    ASSERT_NE(pManager, nullptr);
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientComputeMaterialDefinitionDesc>({"Value", RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT});
+    ASSERT_NE(pDefinition, nullptr);
+
+    for (const RADIENT_STATUS Result : {RADIENT_STATUS_OK, RADIENT_STATUS_FAILED, RADIENT_STATUS_CANCELLED, RADIENT_STATUS_NOT_FOUND})
+    {
+        SCOPED_TRACE(Result);
+        RefCntAutoPtr<TestMaterialDependency> pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+        RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+        pDependency->InputStatus = RADIENT_STATUS_PENDING;
+        ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, pDependency), RADIENT_STATUS_OK);
+        ASSERT_NE(pMaterial, nullptr);
+        ExpectMaterialEditAccess(*pMaterial, true);
+        EXPECT_EQ(pDependency->Queries.load(), 0u);
+        EXPECT_EQ(pDependency->GetReferenceCounters()->GetNumStrongRefs(), 2);
+        EXPECT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+        EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_PENDING);
+        EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+
+        // Both inputs must complete before the material becomes available.
+        pDependency->ProducerStatus = RADIENT_STATUS_OK;
+        ASSERT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+        ExpectMaterialEditAccess(*pMaterial, true);
+        pDependency->InputStatus = Result;
+        ASSERT_EQ(GetRadientAssetLoadStatus(pMaterial), Result);
+        const Uint32 Queries = pDependency->Queries.load();
+        EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), Result);
+        EXPECT_EQ(static_cast<bool>(RadientMaterialAssetManager::GetMaterialView(pMaterial)), Result == RADIENT_STATUS_OK);
+        EXPECT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), Result);
+        ExpectMaterialEditAccess(*pMaterial, true);
+        EXPECT_EQ(pDependency->Queries.load(), Queries);
+        EXPECT_EQ(pDependency->GetReferenceCounters()->GetNumStrongRefs(), 1);
+    }
+}
+
+// A producer can populate a read-only material after polling starts without enabling client edits.
+TEST(RadientMaterialAssetManagerTest, InitialWriterPopulatesReadOnlyMaterial)
+{
+    const RefCntAutoPtr<RadientAssetManagerImpl> pManager = RadientAssetManagerImpl::Create({});
+    ASSERT_NE(pManager, nullptr);
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientComputeMaterialDefinitionDesc>({"Value", RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT});
+    ASSERT_NE(pDefinition, nullptr);
+
+    RefCntAutoPtr<TestMaterialDependency> pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+    RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+    RefCntAutoPtr<IRadientMaterialWriter> pInitialWriter;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, pDependency, &pInitialWriter, /*ReadOnly=*/true),
+              RADIENT_STATUS_OK);
+    ASSERT_NE(pMaterial, nullptr);
+    ASSERT_NE(pInitialWriter, nullptr);
+    ExpectMaterialEditAccess(*pMaterial, false);
+    EXPECT_EQ(pDependency->Queries.load(), 0u);
+    ASSERT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+
+    const Uint64 Version = pMaterial->GetVersion();
+    ASSERT_EQ(SetMaterialParameter(*pDefinition, *pInitialWriter, "Value", 0.75f), RADIENT_STATUS_OK);
+    ASSERT_EQ(pInitialWriter->Commit(), RADIENT_STATUS_OK);
+    EXPECT_EQ(pMaterial->GetVersion(), Version + 1);
+    const RefCntWeakPtr<IRadientMaterialWriter> WeakWriter{pInitialWriter};
+    pInitialWriter.Release();
+    EXPECT_FALSE(WeakWriter.IsValid());
+    EXPECT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+    EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+
+    pDependency->ProducerStatus = RADIENT_STATUS_OK;
+    ASSERT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_OK);
+    ASSERT_TRUE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*pMaterial, "Value"), 0.75f);
+    ExpectMaterialEditAccess(*pMaterial, false);
+}
+
+// A synchronous producer may also request an initial writer without restricting client edits.
+TEST(RadientMaterialAssetManagerTest, InitialWriterPreservesEditableAccess)
+{
+    const RadientMaterialAssetManagerSharedPtr pManager = RadientMaterialAssetManager::Create();
+    ASSERT_NE(pManager, nullptr);
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientPostProcessMaterialDefinitionDesc>({"Value", RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT});
+    ASSERT_NE(pDefinition, nullptr);
+
+    RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+    RefCntAutoPtr<IRadientMaterialWriter> pInitialWriter;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, nullptr, &pInitialWriter),
+              RADIENT_STATUS_OK);
+    ASSERT_NE(pMaterial, nullptr);
+    ASSERT_NE(pInitialWriter, nullptr);
+    ASSERT_EQ(SetMaterialParameter(*pDefinition, *pInitialWriter, "Value", 0.5f), RADIENT_STATUS_OK);
+    ASSERT_EQ(pInitialWriter->Commit(), RADIENT_STATUS_OK);
+    pInitialWriter.Release();
+    EXPECT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_OK);
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*pMaterial, "Value"), 0.5f);
+    ExpectMaterialEditAccess(*pMaterial, true);
+}
+
+// Destroying a material or rejecting its creation must leave no outstanding dependency reference.
+TEST(RadientMaterialAssetManagerTest, PendingDependencyLifetime)
+{
+    const RefCntAutoPtr<RadientAssetManagerImpl> pManager = RadientAssetManagerImpl::Create({});
+    ASSERT_NE(pManager, nullptr);
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientComputeMaterialDefinitionDesc>({"Value", RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT});
+    ASSERT_NE(pDefinition, nullptr);
+
+    RefCntAutoPtr<TestMaterialDependency> pPending{MakeNewRCObj<TestMaterialDependency>()()};
+    RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, pPending), RADIENT_STATUS_OK);
+    const RefCntWeakPtr<TestMaterialDependency> WeakPending{pPending};
+    pPending.Release();
+    EXPECT_TRUE(WeakPending.IsValid());
+    pMaterial.Release();
+    EXPECT_FALSE(WeakPending.IsValid());
+
+    ASSERT_EQ(pManager->Stop(nullptr), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientAssetDependency> pRejectedDependency{MakeNewRCObj<TestMaterialDependency>()()};
+    RefCntAutoPtr<IRadientMaterialWriter>  pInitialWriter;
+    EXPECT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, pRejectedDependency, &pInitialWriter, /*ReadOnly=*/true),
+              RADIENT_STATUS_INVALID_OPERATION);
+    EXPECT_EQ(pMaterial, nullptr);
+    EXPECT_EQ(pInitialWriter, nullptr);
+    EXPECT_EQ(pRejectedDependency->GetReferenceCounters()->GetNumStrongRefs(), 1);
+}
+
+// Concurrent status and view queries must return promptly while one thread polls the dependency.
+TEST(RadientMaterialAssetManagerTest, ConcurrentLoadQueriesShareOneExternalPoll)
+{
+    struct Dependency final : ObjectBase<IRadientAssetDependency>
+    {
+        using TBase = ObjectBase<IRadientAssetDependency>;
+        using TBase::TBase;
+        IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientAssetDependency, TBase)
+
+        mutable std::promise<void>  Started;
+        mutable std::promise<void>  Resume;
+        mutable std::atomic<Uint32> Queries{0};
+
+        RADIENT_STATUS DILIGENT_CALL_TYPE GetStatus() const noexcept override
+        {
+            if (++Queries != 1)
+                return RADIENT_STATUS_OK;
+
+            // Bound the pause so a query waiting on the scanner cannot deadlock the test.
+            const std::future<void> ResumeFuture = Resume.get_future();
+            Started.set_value();
+            return ResumeFuture.wait_for(std::chrono::seconds{5}) == std::future_status::ready ?
+                RADIENT_STATUS_OK :
+                RADIENT_STATUS_FAILED;
+        }
+    };
+
+    const RadientMaterialAssetManagerSharedPtr pManager = RadientMaterialAssetManager::Create();
+    ASSERT_NE(pManager, nullptr);
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientComputeMaterialDefinitionDesc>({"Value", RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT});
+    ASSERT_NE(pDefinition, nullptr);
+
+    RefCntAutoPtr<Dependency>            pDependency{MakeNewRCObj<Dependency>()()};
+    RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial, pDependency, nullptr, /*ReadOnly=*/true), RADIENT_STATUS_OK);
+    ASSERT_NE(pMaterial, nullptr);
+
+    const std::future<void>     Started = pDependency->Started.get_future();
+    std::future<RADIENT_STATUS> Worker  = std::async(std::launch::async, [&pMaterial]() {
+        return RadientMaterialAssetManager::GetLoadStatus(pMaterial);
+    });
+    ASSERT_EQ(Started.wait_for(std::chrono::seconds{5}), std::future_status::ready)
+        << "The worker never entered the dependency poll";
+    EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_PENDING);
+    EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    ExpectMaterialEditAccess(*pMaterial, false);
+    pDependency->Resume.set_value();
+    EXPECT_EQ(Worker.get(), RADIENT_STATUS_OK) << "The dependency timed out waiting for concurrent queries to return";
+    ExpectMaterialEditAccess(*pMaterial, false);
+    EXPECT_EQ(pDependency->Queries.load(), 1u);
+    const RefCntWeakPtr<Dependency> WeakDependency{pDependency};
+    pDependency.Release();
+    EXPECT_FALSE(WeakDependency.IsValid());
+    EXPECT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_OK);
 }
 
 class RadientMaterialTextureSelectionTest : public ::testing::Test
@@ -743,9 +1001,10 @@ protected:
         return pTexture;
     }
 
-    RefCntAutoPtr<IRadientMaterialAsset> CreateMaterial(IRadientTextureAsset* pRequested,
-                                                        IRadientTextureAsset* pFallback    = nullptr,
-                                                        Uint32                TextureCount = 1)
+    RefCntAutoPtr<IRadientMaterialAsset> CreateMaterial(IRadientTextureAsset*    pRequested,
+                                                        IRadientTextureAsset*    pFallback    = nullptr,
+                                                        Uint32                   TextureCount = 1,
+                                                        IRadientAssetDependency* pDependency  = nullptr)
     {
         std::vector<std::string>                  Names(TextureCount);
         std::vector<RadientMaterialParameterDesc> Parameters(TextureCount);
@@ -766,7 +1025,7 @@ protected:
             return {};
 
         RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-        EXPECT_EQ(m_pMaterialManager->CreateMaterial(pDefinition, &pMaterial), RADIENT_STATUS_OK);
+        EXPECT_EQ(m_pMaterialManager->CreateMaterial({pDefinition}, &pMaterial, pDependency), RADIENT_STATUS_OK);
         if (!pMaterial)
             return {};
         RefCntAutoPtr<IRadientMaterialWriter> pWriter;
@@ -818,6 +1077,206 @@ TEST_F(RadientMaterialTextureSelectionTest, RetriesPendingSelectionAndPublishesT
     ASSERT_EQ(View.TextureCount, 1u);
     EXPECT_EQ(View.pTextures[0].pTexture, pTexture);
     EXPECT_EQ(pTexture->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount + 1);
+}
+
+// The initial surface writer obeys the same texture freeze as a regular writer.
+TEST_F(RadientMaterialTextureSelectionTest, InitialSurfaceWriterRespectsTextureFreeze)
+{
+    const RefCntAutoPtr<IRadientTextureAsset> pTexture = LoadTexture();
+    ASSERT_NE(pTexture, nullptr);
+    ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientSurfaceMaterialDefinitionDesc>({"Texture", RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE});
+    ASSERT_NE(pDefinition, nullptr);
+    RadientMaterialParameterHandle Handle;
+    ASSERT_EQ(pDefinition->FindParameter("Texture", &Handle), RADIENT_STATUS_OK);
+
+    RefCntAutoPtr<TestMaterialDependency> pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+    RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+    RefCntAutoPtr<IRadientMaterialWriter> pInitialWriter;
+    ASSERT_EQ(m_pMaterialManager->CreateMaterial({pDefinition}, &pMaterial, pDependency, &pInitialWriter, /*ReadOnly=*/true),
+              RADIENT_STATUS_OK);
+    ASSERT_NE(pMaterial, nullptr);
+    ASSERT_NE(pInitialWriter, nullptr);
+    ExpectMaterialEditAccess(*pMaterial, false);
+    RefCntAutoPtr<IRadientSurfaceMaterialWriter> pWriter{pInitialWriter, IID_RadientSurfaceMaterialWriter};
+    ASSERT_NE(pWriter, nullptr);
+    pInitialWriter.Release();
+
+    ASSERT_EQ(pWriter->SetTexture(Handle, 0, pTexture), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    ASSERT_EQ(pWriter->SetAlphaCutoff(0.25f), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+
+    // A rejected texture reassignment must leave the entire commit unapplied.
+    ASSERT_EQ(pWriter->SetTexture(Handle, 0, nullptr), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->SetAlphaCutoff(0.75f), RADIENT_STATUS_OK);
+    EXPECT_EQ(pWriter->Commit(), RADIENT_STATUS_INVALID_OPERATION);
+    pWriter.Release();
+    pDependency->ProducerStatus = RADIENT_STATUS_OK;
+
+    const RadientMaterialAssetView View = RadientMaterialAssetManager::GetMaterialView(pMaterial);
+    ASSERT_TRUE(View);
+    EXPECT_EQ(View.GetTextureAsset(0), pTexture);
+    RefCntAutoPtr<IRadientSurfaceMaterialAsset> pSurface{pMaterial, IID_RadientSurfaceMaterialAsset};
+    ASSERT_NE(pSurface, nullptr);
+    EXPECT_FLOAT_EQ(pSurface->GetAlphaCutoff(), 0.25f);
+    ExpectMaterialEditAccess(*pMaterial, false);
+}
+
+// Complete the texture and producer in either order and verify each dependency's lifetime.
+TEST_F(RadientMaterialTextureSelectionTest, ExternalDependencyAndTextureMustBothFinish)
+{
+    for (const bool TextureFirst : {false, true})
+    {
+        SCOPED_TRACE(TextureFirst);
+        const RefCntAutoPtr<IRadientTextureAsset> pTexture = LoadTexture();
+        ASSERT_NE(pTexture, nullptr);
+        RadientMaterialParameterDesc Parameter{"Texture", RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE};
+        Parameter.pDefaultTexture = pTexture;
+        const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+            CreateSingleParameterDefinition<RadientSurfaceMaterialDefinitionDesc>(Parameter);
+        ASSERT_NE(pDefinition, nullptr);
+
+        RefCntAutoPtr<TestMaterialDependency> pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+        RefCntAutoPtr<IRadientMaterialAsset>  pMaterial;
+        ASSERT_EQ(m_pMaterialManager->CreateMaterial({pDefinition}, &pMaterial, pDependency), RADIENT_STATUS_OK);
+        ASSERT_NE(pMaterial, nullptr);
+        ExpectMaterialEditAccess(*pMaterial, true);
+
+        if (TextureFirst)
+        {
+            ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+        }
+        else
+        {
+            pDependency->ProducerStatus = RADIENT_STATUS_OK;
+        }
+
+        EXPECT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+        const Uint32 Queries = pDependency->Queries.load();
+        EXPECT_EQ(Queries, 1u);
+        EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_PENDING);
+        EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+        ExpectMaterialEditAccess(*pMaterial, true);
+
+        const RefCntWeakPtr<TestMaterialDependency> WeakDependency{pDependency};
+        if (TextureFirst)
+        {
+            // The producer may release its result before the material polls again.
+            pDependency->ProducerStatus = RADIENT_STATUS_OK;
+            pDependency.Release();
+            ASSERT_TRUE(WeakDependency.IsValid());
+        }
+        else
+        {
+            EXPECT_EQ(pDependency->Queries.load(), Queries);
+            pDependency.Release();
+            EXPECT_FALSE(WeakDependency.IsValid());
+            ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+        }
+
+        ASSERT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_OK);
+        EXPECT_FALSE(WeakDependency.IsValid());
+        EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_NO_GPU_DATA);
+        const RadientMaterialAssetView View = RadientMaterialAssetManager::GetMaterialView(pMaterial);
+        ASSERT_TRUE(View);
+        EXPECT_EQ(View.GetTextureAsset(0), pTexture);
+        ExpectMaterialEditAccess(*pMaterial, true);
+    }
+}
+
+// Repeated polls must leave ready textures unselected until the producer finishes.
+TEST_F(RadientMaterialTextureSelectionTest, ReadyTexturesWaitForExternalDependency)
+{
+    const RefCntAutoPtr<IRadientTextureAsset> pTexture = LoadTexture();
+    ASSERT_NE(pTexture, nullptr);
+    ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(RadientTextureAssetManager::GetLoadStatus(pTexture), RADIENT_STATUS_OK);
+
+    constexpr Uint32                           TextureCount = 16;
+    RefCntAutoPtr<TestMaterialDependency>      pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+    const RefCntAutoPtr<IRadientMaterialAsset> pMaterial = CreateMaterial(pTexture, nullptr, TextureCount, pDependency);
+    ASSERT_NE(pMaterial, nullptr);
+    EXPECT_FALSE(pMaterial->IsReadOnly());
+
+    const Int32      ReferenceCount = pTexture->GetReferenceCounters()->GetNumStrongRefs();
+    constexpr Uint32 PollCount      = 100;
+    for (Uint32 Attempt = 0; Attempt < PollCount; ++Attempt)
+    {
+        ASSERT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+    }
+    EXPECT_EQ(pDependency->Queries.load(), PollCount);
+    EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_PENDING);
+    EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    EXPECT_EQ(pTexture->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount);
+
+    pDependency->ProducerStatus = RADIENT_STATUS_OK;
+    ASSERT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_OK);
+    const RadientMaterialAssetView View = RadientMaterialAssetManager::GetMaterialView(pMaterial);
+    ASSERT_TRUE(View);
+    ASSERT_EQ(View.TextureCount, TextureCount);
+    for (Uint32 Index = 0; Index < TextureCount; ++Index)
+    {
+        EXPECT_EQ(View.GetTextureAsset(Index), pTexture);
+    }
+    EXPECT_EQ(pTexture->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount + static_cast<Int32>(TextureCount));
+}
+
+// A specific texture failure overrides a pending, cancelled, or failed producer and releases it.
+TEST_F(RadientMaterialTextureSelectionTest, TextureFailureTakesPriorityOverPendingOrGenericFailure)
+{
+    const RefCntAutoPtr<IRadientTextureAsset> pTexture = LoadTexture(true);
+    ASSERT_NE(pTexture, nullptr);
+    RadientMaterialParameterDesc Parameter{"Texture", RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE};
+    Parameter.pDefaultTexture = pTexture;
+    const RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition =
+        CreateSingleParameterDefinition<RadientComputeMaterialDefinitionDesc>(Parameter);
+    ASSERT_NE(pDefinition, nullptr);
+
+    for (const RADIENT_STATUS ProducerStatus : {RADIENT_STATUS_PENDING, RADIENT_STATUS_CANCELLED, RADIENT_STATUS_FAILED})
+    {
+        SCOPED_TRACE(ProducerStatus);
+        RefCntAutoPtr<TestMaterialDependency> pDependency{MakeNewRCObj<TestMaterialDependency>()()};
+        pDependency->ProducerStatus = ProducerStatus;
+        RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+        ASSERT_EQ(m_pMaterialManager->CreateMaterial({pDefinition}, &pMaterial, pDependency), RADIENT_STATUS_OK);
+        ASSERT_NE(pMaterial, nullptr);
+
+        const RefCntWeakPtr<TestMaterialDependency> WeakDependency{pDependency};
+        pDependency.Release();
+        EXPECT_TRUE(WeakDependency.IsValid());
+        EXPECT_EQ(GetRadientAssetLoadStatus(pMaterial), RADIENT_STATUS_INVALID_OPERATION);
+        EXPECT_FALSE(WeakDependency.IsValid());
+        EXPECT_EQ(RadientMaterialAssetManager::GetGPUResourceStatus(pMaterial), RADIENT_STATUS_INVALID_OPERATION);
+        EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    }
+}
+
+TEST_F(RadientMaterialTextureSelectionTest, PendingRequestLeavesReadyFallbackOwnedByDefinition)
+{
+    const RefCntAutoPtr<IRadientTextureAsset> pFallback = LoadTexture();
+    ASSERT_NE(pFallback, nullptr);
+    ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(RadientTextureAssetManager::GetLoadStatus(pFallback), RADIENT_STATUS_OK);
+    const Int32 ReferenceCount = pFallback->GetReferenceCounters()->GetNumStrongRefs();
+
+    const RefCntAutoPtr<IRadientTextureAsset> pRequested = LoadTexture();
+    ASSERT_NE(pRequested, nullptr);
+    const RefCntAutoPtr<IRadientMaterialAsset> pMaterial = CreateMaterial(pRequested, pFallback);
+    ASSERT_NE(pMaterial, nullptr);
+
+    // Only the definition retains the default while the requested texture loads.
+    EXPECT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_PENDING);
+    EXPECT_FALSE(RadientMaterialAssetManager::GetMaterialView(pMaterial));
+    EXPECT_EQ(pFallback->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount + 1);
+
+    ASSERT_TRUE(m_pThreadPool->ProcessTask(0, false));
+    const RadientMaterialAssetView View = RadientMaterialAssetManager::GetMaterialView(pMaterial);
+    ASSERT_TRUE(View);
+    EXPECT_EQ(View.GetTextureAsset(0), pRequested);
+    EXPECT_EQ(pFallback->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount + 1);
 }
 
 TEST_F(RadientMaterialTextureSelectionTest, RetainsFallbackBeforeFinalizationAndReleasesFailedRequest)

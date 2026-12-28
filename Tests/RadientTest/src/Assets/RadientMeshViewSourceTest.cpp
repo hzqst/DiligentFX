@@ -75,6 +75,23 @@ RefCntAutoPtr<IRadientMaterialAsset> CreateMaterial(RadientMaterialAssetManager&
     return pMaterial;
 }
 
+void ExpectInvalidSecondPrimitiveLeavesSourceEmpty(const RadientMeshPrimitiveCreateInfo& SecondPrimitive)
+{
+    RadientMaterialAssetManagerSharedPtr pMaterialManager = RadientMaterialAssetManager::Create();
+    ASSERT_NE(pMaterialManager, nullptr);
+    RefCntAutoPtr<IRadientMaterialAsset> pMaterial = CreateMaterial(*pMaterialManager);
+    ASSERT_NE(pMaterial, nullptr);
+
+    RadientMeshPrimitiveCreateInfo Primitives[] = {MakePrimitive(0, 3), SecondPrimitive};
+    Primitives[0].pMaterial                     = pMaterial;
+    const Int32 ReferenceCount                  = pMaterial->GetReferenceCounters()->GetNumStrongRefs();
+
+    const RadientMeshViewSource View{MakeViewCI(Primitives, 2), 3};
+    EXPECT_EQ(View.GetStatus(), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(View.GetPrimitiveCount(), 0u);
+    EXPECT_EQ(pMaterial->GetReferenceCounters()->GetNumStrongRefs(), ReferenceCount);
+}
+
 } // namespace
 
 TEST(RadientMeshViewSourceTest, RejectsInvalidCreateInfo)
@@ -99,6 +116,21 @@ TEST(RadientMeshViewSourceTest, RejectsInvalidCreateInfo)
     InvalidPrimitive.FirstElement = 2;
     InvalidPrimitive.ElementCount = 2;
     EXPECT_EQ(CreateViewStatus(MakeViewCI(&InvalidPrimitive, 1), 3), RADIENT_STATUS_INVALID_ARGUMENT);
+}
+
+// An invalid second range must reject the entire borrowed view before it retains the first material.
+TEST(RadientMeshViewSourceTest, InvalidBorrowedRangeLeavesSourceEmpty)
+{
+    ExpectInvalidSecondPrimitiveLeavesSourceEmpty(MakePrimitive(2, 2));
+}
+
+// Inverted bounds on a valid draw range must also leave the failed source empty.
+TEST(RadientMeshViewSourceTest, InvalidBorrowedBoundsLeaveSourceEmpty)
+{
+    const RadientBounds            InvertedBounds{{1, 0, 0}, {0, 1, 1}};
+    RadientMeshPrimitiveCreateInfo Primitive = MakePrimitive(0, 3);
+    Primitive.pLocalBounds                   = &InvertedBounds;
+    ExpectInvalidSecondPrimitiveLeavesSourceEmpty(Primitive);
 }
 
 TEST(RadientMeshViewSourceTest, CopiesPrimitiveRangesAndKeepsMaterialsAlive)
@@ -251,8 +283,7 @@ TEST(RadientMeshViewSourceTest, GeometryIndicesSelectValidationRanges)
 
     RadientMeshViewSource View{
         MakeViewCI(Primitives.data(), static_cast<Uint32>(Primitives.size()), GeometryIndices.data()),
-        GeometryElementCounts.data(),
-        static_cast<Uint32>(GeometryElementCounts.size())};
+        GeometryElementCounts};
 
     ASSERT_EQ(View.GetStatus(), RADIENT_STATUS_OK);
     EXPECT_EQ(View.GetGeometryIndex(0), 0u);
@@ -264,16 +295,14 @@ TEST(RadientMeshViewSourceTest, GeometryIndicesSelectValidationRanges)
     std::array<Uint32, 2> WrongGeometryForRange{0, 0};
     RadientMeshViewSource InvalidRangeView{
         MakeViewCI(Primitives.data(), static_cast<Uint32>(Primitives.size()), WrongGeometryForRange.data()),
-        GeometryElementCounts.data(),
-        static_cast<Uint32>(GeometryElementCounts.size())};
+        GeometryElementCounts};
     EXPECT_EQ(InvalidRangeView.GetStatus(), RADIENT_STATUS_INVALID_ARGUMENT);
 
     // Geometry indices must reference one of the source geometries.
     std::array<Uint32, 2> OutOfRangeGeometry{0, 2};
     RadientMeshViewSource InvalidGeometryView{
         MakeViewCI(Primitives.data(), static_cast<Uint32>(Primitives.size()), OutOfRangeGeometry.data()),
-        GeometryElementCounts.data(),
-        static_cast<Uint32>(GeometryElementCounts.size())};
+        GeometryElementCounts};
     EXPECT_EQ(InvalidGeometryView.GetStatus(), RADIENT_STATUS_INVALID_ARGUMENT);
 }
 
@@ -291,12 +320,10 @@ TEST(RadientMeshViewSourceTest, CacheKeyIncludesGeometrySourcesAndIndices)
 
     RadientMeshViewSource View0{
         MakeViewCI(&Primitive, 1, Geometry0.data()),
-        GeometryElementCounts.data(),
-        static_cast<Uint32>(GeometryElementCounts.size())};
+        GeometryElementCounts};
     RadientMeshViewSource View1{
         MakeViewCI(&Primitive, 1, Geometry1.data()),
-        GeometryElementCounts.data(),
-        static_cast<Uint32>(GeometryElementCounts.size())};
+        GeometryElementCounts};
 
     const std::string CacheKey = View0.MakeCacheKey(GeometryKeys);
     ASSERT_FALSE(CacheKey.empty());

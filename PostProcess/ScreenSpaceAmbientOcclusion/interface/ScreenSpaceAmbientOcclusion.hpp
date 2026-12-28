@@ -29,7 +29,6 @@
 /// Defines Diligent::ScreenSpaceAmbientOcclusion class implementing screen-space ambient occlusion post-process effect.
 
 #include <unordered_map>
-#include <vector>
 #include <memory>
 
 #include "../../../../DiligentCore/Common/interface/Timer.hpp"
@@ -65,7 +64,10 @@ public:
         FEATURE_FLAG_HALF_PRECISION_DEPTH = 1u << 0u,
 
         /// Compute the effect in half resolution.
-        FEATURE_FLAG_HALF_RESOLUTION = 1u << 1u
+        FEATURE_FLAG_HALF_RESOLUTION = 1u << 1u,
+
+        /// The normal buffer stores world-space normals encoded by EncodeOctahedralNormal in RG.
+        FEATURE_FLAG_OCTAHEDRAL_NORMALS = 1u << 2u
     };
 
     /// Ambient occlusion algorithm.
@@ -80,6 +82,16 @@ public:
         /// Visibility Bitmask Ambient Occlusion (partial occlusion via a per-sector bit field).
         ALGORITHM_TYPE_VBAO = 2
     };
+
+    /// Shared inputs to request from PostFXContext.
+    static constexpr PostFXContext::RESOURCE_FLAGS GetRequiredResources()
+    {
+        return PostFXContext::RESOURCE_BLUE_NOISE |
+            PostFXContext::RESOURCE_REPROJECTED_DEPTH |
+            PostFXContext::RESOURCE_CLOSEST_MOTION |
+            PostFXContext::RESOURCE_PREVIOUS_DEPTH |
+            PostFXContext::RESOURCE_DEPTH_PYRAMID;
+    }
 
     /// Render attributes.
     struct RenderAttributes
@@ -123,6 +135,9 @@ public:
 
     ~ScreenSpaceAmbientOcclusion();
 
+    /// Drops bindings and shared intermediates when disabled. Prepare resources before using the effect again.
+    void ReleaseBindings();
+
     /// Prepares the effect for rendering.
     void PrepareResources(IRenderDevice* pDevice, IDeviceContext* pDeviceContext, PostFXContext* pPostFXContext, FEATURE_FLAGS FeatureFlags);
 
@@ -137,7 +152,13 @@ public:
     ITextureView* GetAmbientOcclusionSRV() const;
 
 private:
-    using RenderTechnique  = PostFXRenderTechnique;
+    struct RenderTechnique : PostFXRenderTechnique
+    {
+        // Mip inputs belong to this technique's SRB and are resolved when it is created.
+        IShaderResourceVariable* pDepthMip   = nullptr;
+        IShaderResourceVariable* pHistoryMip = nullptr;
+    };
+
     using ResourceInternal = RefCntAutoPtr<IDeviceObject>;
 
     enum RENDER_TECH : Uint32
@@ -155,30 +176,21 @@ private:
 
     enum RESOURCE_IDENTIFIER : Uint32
     {
-        RESOURCE_IDENTIFIER_INPUT_DEPTH = 0,
-        RESOURCE_IDENTIFIER_INPUT_NORMAL,
-        RESOURCE_IDENTIFIER_INPUT_LAST = RESOURCE_IDENTIFIER_INPUT_NORMAL,
+        RESOURCE_IDENTIFIER_INPUT_NORMAL = 0,
+        RESOURCE_IDENTIFIER_INPUT_LAST   = RESOURCE_IDENTIFIER_INPUT_NORMAL,
         RESOURCE_IDENTIFIER_CONSTANT_BUFFER,
         RESOURCE_IDENTIFIER_DEPTH_CHECKERBOARD_HALF_RES,
-        RESOURCE_IDENTIFIER_DEPTH_PREFILTERED,
-        RESOURCE_IDENTIFIER_DEPTH_PREFILTERED_INTERMEDIATE,
-        RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED,
-        RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED_INTERMEDIATE,
+        RESOURCE_IDENTIFIER_OCCLUSION_HALF_RES,
         RESOURCE_IDENTIFIER_OCCLUSION,
-        RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0,
-        RESOURCE_IDENTIFIER_OCCLUSION_HISTORY1,
         RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0,
         RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH1,
-        RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED,
-        RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED_INTERMEDIATE,
-        RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESAMPLED,
         RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED,
-        RESOURCE_IDENTIFIER_OCCLUSION_UPSAMPLED,
         RESOURCE_IDENTIFIER_COUNT
     };
 
     bool PrepareShadersAndPSO(const RenderAttributes& RenderAttribs);
 
+    void ReleaseShaderBindings();
     void UpdateConstantBuffer(const RenderAttributes& RenderAttribs, bool ResetTimer);
 
     void ComputeDepthCheckerboard(const RenderAttributes& RenderAttribs);
@@ -239,29 +251,25 @@ private:
 
     std::unique_ptr<HLSL::ScreenSpaceAmbientOcclusionAttribs> m_SSAOAttribs;
 
-    std::vector<RefCntAutoPtr<ITextureView>> m_ConvolutedHistoryMipMapRTV;
-    std::vector<RefCntAutoPtr<ITextureView>> m_ConvolutedHistoryMipMapSRV;
-
-    std::vector<RefCntAutoPtr<ITextureView>> m_ConvolutedDepthMipMapRTV;
-    std::vector<RefCntAutoPtr<ITextureView>> m_ConvolutedDepthMipMapSRV;
-
-    std::vector<RefCntAutoPtr<ITextureView>> m_PrefilteredDepthMipMapRTV;
-    std::vector<RefCntAutoPtr<ITextureView>> m_PrefilteredDepthMipMapSRV;
+    std::shared_ptr<PostFXMipChain> m_pPrefilteredDepth;
+    std::shared_ptr<PostFXMipChain> m_pConvolutedDepth;
+    std::unique_ptr<PostFXMipChain> m_pConvolutedHistory;
 
     struct
     {
-        TEXTURE_FORMAT PrefileteredDepth = TEX_FORMAT_R32_FLOAT;
+        TEXTURE_FORMAT DepthPyramid      = TEX_FORMAT_R32_FLOAT;
         TEXTURE_FORMAT CheckerBoardDepth = TEX_FORMAT_R32_FLOAT;
-        TEXTURE_FORMAT ConvolutionDepth  = TEX_FORMAT_R32_FLOAT;
         TEXTURE_FORMAT Occlusion         = TEX_FORMAT_R8_UNORM;
         TEXTURE_FORMAT HistoryLength     = TEX_FORMAT_R16_FLOAT;
 
     } m_BackBufferFormats;
 
-    Uint32 m_BackBufferWidth  = 0;
-    Uint32 m_BackBufferHeight = 0;
-    Uint32 m_CurrentFrameIdx  = 0;
-    Uint32 m_LastFrameIdx     = ~0u;
+    UniqueIdentifier m_TextureCacheVersion  = 0;
+    UniqueIdentifier m_MipChainCacheVersion = 0;
+    Uint32           m_BackBufferWidth      = 0;
+    Uint32           m_BackBufferHeight     = 0;
+    Uint32           m_CurrentFrameIdx      = 0;
+    Uint32           m_LastFrameIdx         = ~0u;
 
     FEATURE_FLAGS  m_FeatureFlags    = FEATURE_FLAG_NONE;
     ALGORITHM_TYPE m_Algorithm       = ALGORITHM_TYPE_GTAO;

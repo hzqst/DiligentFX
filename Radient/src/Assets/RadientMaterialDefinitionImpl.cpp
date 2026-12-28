@@ -580,10 +580,12 @@ RadientMaterialDefinitionImpl::PackedData RadientMaterialDefinitionImpl::PackDat
     Allocator.AddSpace<RadientMaterialShaderTexturePacking>(ShaderDataLayout.TexturePackingCount);
     if (ShaderDataLayout.pSurfacePacking != nullptr)
         Allocator.AddSpace<RadientSurfaceMaterialShaderParameterPacking>();
-    for (Uint32 InitializationIndex = 0; InitializationIndex < ShaderDataLayout.InitializationCount; ++InitializationIndex)
-        Allocator.AddSpace(ShaderDataLayout.pInitializations[InitializationIndex].Size, alignof(Uint32));
+    // Match the write order below: strings can add padding before aligned initialization data.
     Allocator.AddSpaceForString(DefinitionName);
     Allocator.AddSpaceForString(Desc.Reference.URI);
+    Allocator.AddSpaceForString(Desc.Reference.BaseURI);
+    for (Uint32 InitializationIndex = 0; InitializationIndex < ShaderDataLayout.InitializationCount; ++InitializationIndex)
+        Allocator.AddSpace(ShaderDataLayout.pInitializations[InitializationIndex].Size, alignof(Uint32));
 
     for (Uint32 Index = 0; Index < Desc.ParameterCount; ++Index)
     {
@@ -646,6 +648,7 @@ RadientMaterialDefinitionImpl::PackedData RadientMaterialDefinitionImpl::PackDat
     pPackedDesc->Name                    = Writer.CopyString(DefinitionName);
     pPackedDesc->Reference               = Desc.Reference;
     pPackedDesc->Reference.URI           = Writer.CopyString(Desc.Reference.URI);
+    pPackedDesc->Reference.BaseURI       = Writer.CopyString(Desc.Reference.BaseURI);
     pPackedDesc->pParameters             = pParameters;
     Data.PackingPlan.Size                = ShaderDataLayout.Size;
     Data.PackingPlan.InitializationCount = ShaderDataLayout.InitializationCount;
@@ -784,16 +787,17 @@ RADIENT_STATUS DILIGENT_CALL_TYPE RadientMaterialDefinitionImpl::FindParameter(
 }
 
 RefCntAutoPtr<IRadientMaterialAsset> RadientMaterialDefinitionImpl::CreateAsset(
-    const RadientMaterialDetail::MaterialAssetIdentity& Identity)
+    const RadientMaterialDetail::MaterialAssetCreateInfo& CI,
+    IRadientMaterialWriter**                              ppInitialWriter)
 {
     switch (m_Data.GetDesc().Type)
     {
         case RADIENT_MATERIAL_DEFINITION_TYPE_SURFACE:
-            return RadientMaterialDetail::MakeSurfaceMaterialAsset(this, m_DefinitionHandle, Identity);
+            return RadientMaterialDetail::MakeSurfaceMaterialAsset(this, m_DefinitionHandle, CI, ppInitialWriter);
 
         case RADIENT_MATERIAL_DEFINITION_TYPE_POST_PROCESS:
         case RADIENT_MATERIAL_DEFINITION_TYPE_COMPUTE:
-            return RadientMaterialDetail::MakeGenericMaterialAsset(this, m_DefinitionHandle, Identity);
+            return RadientMaterialDetail::MakeGenericMaterialAsset(this, m_DefinitionHandle, CI, ppInitialWriter);
 
         default:
             UNEXPECTED("Unexpected material definition type");

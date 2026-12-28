@@ -122,16 +122,14 @@ void RadientAssets_C_UseTypes(void)
 
 void RadientAssets_C_TestMacros(IRadientAssetManager* pAssetManager)
 {
-    const RadientAssetManagerDesc*   pDesc               = IRadientAssetManager_GetDesc(pAssetManager);
-    RadientMeshCreateInfo            MeshCI              = {0};
-    RadientTextureLoadInfo           TextureInfo         = {0};
-    RadientSceneLoadInfo             SceneLoadInfo       = {0};
-    IRadientMeshAsset*               pMesh               = 0;
-    IRadientMaterialDefinitionAsset* pMaterialDefinition = 0;
-    IRadientMaterialAsset*           pMaterial           = 0;
-    IRadientTextureAsset*            pTexture            = 0;
-    IRadientSceneAsset*              pScene              = 0;
-    RADIENT_STATUS                   Status              = RADIENT_STATUS_OK;
+    const RadientAssetManagerDesc* pDesc         = IRadientAssetManager_GetDesc(pAssetManager);
+    RadientMeshCreateInfo          MeshCI        = {0};
+    RadientTextureLoadInfo         TextureInfo   = {0};
+    RadientSceneLoadInfo           SceneLoadInfo = {0};
+    IRadientMeshAsset*             pMesh         = 0;
+    IRadientTextureAsset*          pTexture      = 0;
+    IRadientSceneAsset*            pScene        = 0;
+    RADIENT_STATUS                 Status        = RADIENT_STATUS_OK;
 
     Status = IRadientAssetManager_CreateMesh(pAssetManager, &MeshCI, &pMesh);
     if (pMesh != 0)
@@ -153,7 +151,6 @@ void RadientAssets_C_TestMacros(IRadientAssetManager* pAssetManager)
         }
         (void)pWeights;
     }
-    Status = IRadientAssetManager_CreateMaterial(pAssetManager, pMaterialDefinition, &pMaterial);
     Status = IRadientAssetManager_LoadTexture(pAssetManager, &TextureInfo, &pTexture);
     if (pTexture != 0)
     {
@@ -167,21 +164,40 @@ void RadientAssets_C_TestMacros(IRadientAssetManager* pAssetManager)
         (void)Format;
         (void)MipLevels;
     }
+    Status = IRadientAssetManager_UpdateGPUResources(pAssetManager, 0);
     Status = IRadientAssetManager_LoadScene(pAssetManager, &SceneLoadInfo, &pScene);
     if (pScene != 0)
     {
         const RadientSceneAssetDesc* pSceneDesc = IRadientSceneAsset_GetDesc(pScene);
         if (pSceneDesc->AnimationClipCount != 0)
         {
-            IRadientAnimationClipAsset* pClip = pSceneDesc->ppAnimationClips[0];
-            (void)pClip;
+            IRadientAnimationClipAsset* pClip           = 0;
+            Uint32                      NumClipsWritten = 0;
+            Status                                      = IRadientSceneAsset_GetAnimationClips(pScene, 0, 1, &pClip, &NumClipsWritten);
+        }
+        if (pSceneDesc->MeshCount != 0)
+        {
+            IRadientMeshAsset* pSceneMesh       = 0;
+            Uint32             NumMeshesWritten = 0;
+            Status                              = IRadientSceneAsset_GetMeshes(pScene, 0, 1, &pSceneMesh, &NumMeshesWritten);
+        }
+        if (pSceneDesc->MaterialCount != 0)
+        {
+            IRadientMaterialAsset* pSceneMaterial      = 0;
+            Uint32                 NumMaterialsWritten = 0;
+            Status                                     = IRadientSceneAsset_GetMaterials(pScene, 0, 1, &pSceneMaterial, &NumMaterialsWritten);
+        }
+        if (pSceneDesc->TextureCount != 0)
+        {
+            IRadientTextureAsset* pSceneTexture      = 0;
+            Uint32                NumTexturesWritten = 0;
+            Status                                   = IRadientSceneAsset_GetTextures(pScene, 0, 1, &pSceneTexture, &NumTexturesWritten);
         }
         (void)pSceneDesc;
     }
 
     (void)pDesc;
     (void)pMesh;
-    (void)pMaterial;
     (void)pTexture;
     (void)pScene;
     (void)Status;

@@ -27,6 +27,7 @@
 #include "RadientRenderTestFixture.hpp"
 #include "RadientTypesX.hpp"
 #include "RadientRenderTestOptions.hpp"
+#include "RadientRenderTests.hpp"
 
 #include "Math/RadientMath.hpp"
 #include "FileSystem.hpp"
@@ -51,6 +52,11 @@ namespace Diligent
 {
 namespace Testing
 {
+
+std::string GetPostFXCaptureBasePath(const char* TestName, const char* BackendSuffix)
+{
+    return std::string{"PostEffects/"} + TestName + '/' + TestName + '_' + BackendSuffix;
+}
 
 namespace
 {
@@ -233,14 +239,13 @@ public:
             return false;
         }
 
-        const RadientRenderTestOptions& Options = GetRadientRenderTestOptions();
-        m_ImageBaseName                         = std::string{pTestInfo->name()} + '_' + BackendSuffix;
-        m_ReferenceDirectory                    = FileSystem::JoinPath(
-            FileSystem::JoinPath(Options.GoldenImagesDirectory, "PostEffects"),
-            pTestInfo->name());
-        m_ReferenceBasePath = FileSystem::JoinPath(m_ReferenceDirectory, m_ImageBaseName);
-        m_ReferencePath     = m_ReferenceBasePath + ".png";
-        m_ReferenceExists   = FileSystem::FileExists(m_ReferencePath.c_str());
+        const RadientRenderTestOptions& Options  = GetRadientRenderTestOptions();
+        const std::filesystem::path     BasePath = GetPostFXCaptureBasePath(pTestInfo->name(), BackendSuffix);
+        m_ImageBaseName                          = BasePath.filename().string();
+        m_ReferenceDirectory                     = FileSystem::JoinPath(Options.GoldenImagesDirectory, BasePath.parent_path().string());
+        m_ReferenceBasePath                      = FileSystem::JoinPath(m_ReferenceDirectory, m_ImageBaseName);
+        m_ReferencePath                          = m_ReferenceBasePath + ".png";
+        m_ReferenceExists                        = Options.CompareGoldenImages && FileSystem::FileExists(m_ReferencePath.c_str());
 
         if (Options.UpdateGoldenImages &&
             !FileSystem::IsDirectory(m_ReferenceDirectory.c_str()) &&
@@ -287,7 +292,7 @@ public:
         if (Options.UpdateGoldenImages)
         {
             pTestingSwapChain->DumpBackBuffer(m_ReferenceBasePath.c_str());
-            if (!m_ReferenceExists)
+            if (Options.CompareGoldenImages && !m_ReferenceExists)
                 ADD_FAILURE() << "Reference image did not exist and was created: " << m_ReferencePath;
         }
         else if (!m_HasReference)
@@ -498,13 +503,10 @@ TEST_F(RadientRender, Bloom)
 
     RadientRenderTargetDesc TargetDesc{};
     TargetDesc.Name       = "Bloom render test target";
-    TargetDesc.Size       = {pSwapChain->GetDesc().Width, pSwapChain->GetDesc().Height};
     TargetDesc.pSwapChain = pSwapChain;
-    TargetDesc.pColorRTV  = pSwapChain->GetCurrentBackBufferRTV();
-    TargetDesc.pDepthDSV  = pSwapChain->GetDepthBufferDSV();
 
     RefCntAutoPtr<IRadientRenderTarget> pRenderTarget;
-    ASSERT_EQ(GetRenderer()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
+    ASSERT_EQ(GetEngine()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
     ASSERT_NE(pRenderTarget, nullptr);
 
     RadientViewDesc ViewDesc{};
@@ -699,13 +701,10 @@ TEST_F(RadientRender, SSAO)
 
     RadientRenderTargetDesc TargetDesc{};
     TargetDesc.Name       = "SSAO render test target";
-    TargetDesc.Size       = {pSwapChain->GetDesc().Width, pSwapChain->GetDesc().Height};
     TargetDesc.pSwapChain = pSwapChain;
-    TargetDesc.pColorRTV  = pSwapChain->GetCurrentBackBufferRTV();
-    TargetDesc.pDepthDSV  = pSwapChain->GetDepthBufferDSV();
 
     RefCntAutoPtr<IRadientRenderTarget> pRenderTarget;
-    ASSERT_EQ(GetRenderer()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
+    ASSERT_EQ(GetEngine()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
     ASSERT_NE(pRenderTarget, nullptr);
 
     RadientViewDesc ViewDesc{};
@@ -905,11 +904,12 @@ TEST_F(RadientRender, SSR)
     static constexpr std::array<Float32, 5>                                 FloorRoughness{0.f, 0.15f, 0.3f, 0.45f, 0.6f};
     std::array<RefCntAutoPtr<IRadientMaterialAsset>, FloorRoughness.size()> FloorMaterials;
     std::array<RefCntAutoPtr<IRadientMeshAsset>, FloorRoughness.size()>     FloorCubes;
+    // The floor is opaque, so fractional base color alpha must leave its SSR inputs unchanged.
     for (size_t StripeIndex = 0; StripeIndex < FloorRoughness.size(); ++StripeIndex)
     {
         const std::string Suffix    = std::to_string(StripeIndex);
         FloorMaterials[StripeIndex] = CreateMaterial(("SSR floor material " + Suffix).c_str(),
-                                                     {0.35f, 0.35f, 0.35f, 1.f},
+                                                     {0.35f, 0.35f, 0.35f, 0.6f},
                                                      1.f,
                                                      FloorRoughness[StripeIndex]);
         ASSERT_NE(FloorMaterials[StripeIndex], nullptr);
@@ -1005,13 +1005,10 @@ TEST_F(RadientRender, SSR)
 
     RadientRenderTargetDesc TargetDesc{};
     TargetDesc.Name       = "SSR render test target";
-    TargetDesc.Size       = {pSwapChain->GetDesc().Width, pSwapChain->GetDesc().Height};
     TargetDesc.pSwapChain = pSwapChain;
-    TargetDesc.pColorRTV  = pSwapChain->GetCurrentBackBufferRTV();
-    TargetDesc.pDepthDSV  = pSwapChain->GetDepthBufferDSV();
 
     RefCntAutoPtr<IRadientRenderTarget> pRenderTarget;
-    ASSERT_EQ(GetRenderer()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
+    ASSERT_EQ(GetEngine()->CreateRenderTarget(TargetDesc, &pRenderTarget), RADIENT_STATUS_OK);
     ASSERT_NE(pRenderTarget, nullptr);
 
     RadientViewDesc ViewDesc{};

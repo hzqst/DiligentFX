@@ -36,15 +36,9 @@
 #include "entt/entity/registry.hpp"
 #include "entt/entity/storage.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4127) // conditional expression is constant
-#    pragma warning(disable : 4702) // unreachable code
-#endif
-#include "absl/container/flat_hash_map.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
+#include "Utilities/RadientAbseilInlinedVector.hpp"
+#include "absl/types/span.h"
 
 #include <cstddef>
 #include <functional>
@@ -102,9 +96,10 @@ public:
         RadientEntityID                         Entity = InvalidRadientEntityID;
         const RadientMeshComponent&             Mesh;
         const RadientMeshRendererComponent&     Renderer;
-        const RadientMaterialBindingsComponent* pMaterialBindings = nullptr;
-        const RadientSkinComponent*             pSkin             = nullptr;
-        const RadientMorphComponent*            pMorph            = nullptr;
+        const RadientMaterialBindingsComponent* pMaterialBindings        = nullptr;
+        Uint64                                  MaterialBindingsRevision = 0;
+        const RadientSkinComponent*             pSkin                    = nullptr;
+        const RadientMorphComponent*            pMorph                   = nullptr;
         const RadientMatrix4x4&                 WorldMatrix;
         const Bool&                             EffectiveVisible;
     };
@@ -178,6 +173,7 @@ public:
     RADIENT_STATUS GetLocalTransform(RadientEntityID Entity, RadientTransform& Transform) const;
     RADIENT_STATUS GetWorldMatrix(RadientEntityID Entity, RadientMatrix4x4& Matrix);
     RADIENT_STATUS GetCachedWorldMatrix(RadientEntityID Entity, RadientMatrix4x4& Matrix) const;
+    RADIENT_STATUS ComputeWorldBounds(RadientEntityID Root, RadientBounds& Bounds);
     RADIENT_STATUS GetCamera(RadientEntityID Entity, RadientCameraComponent& Camera) const;
     RADIENT_STATUS GetMesh(RadientEntityID Entity, RadientMeshComponent& Mesh) const;
     RADIENT_STATUS GetSkin(RadientEntityID Entity, RadientSkinComponent& Skin) const;
@@ -189,6 +185,14 @@ public:
 
     const RadientSceneRevisions&    GetSceneRevisions() const;
     const RenderableChangeLogState& GetRenderableChangeLogState() const;
+
+    // Visit each live root and its descendants. Return false from the visitor
+    // to skip a subtree, for example when it was already visited.
+    // The optional missing-root visitor receives the index of each absent root.
+    template <typename VisitorType, typename MissingRootVisitorType = std::nullptr_t>
+    void VisitEntitySubtrees(absl::Span<const RadientEntityID> Roots,
+                             VisitorType&&                     Visitor,
+                             MissingRootVisitorType&&          VisitMissingRoot = nullptr) const;
 
     // Callback receives RenderableMesh by value, but its members reference registry-owned component data.
     template <typename CallbackType>
@@ -267,7 +271,10 @@ private:
         CHANGE_FLAG_CAMERAS = 1u << 4u,
 
         // Custom component data changed.
-        CHANGE_FLAG_CUSTOM_COMPONENTS = 1u << 5u
+        CHANGE_FLAG_CUSTOM_COMPONENTS = 1u << 5u,
+
+        // An entity was created, destroyed, or reparented.
+        CHANGE_FLAG_HIERARCHY = 1u << 6u
     };
     DECLARE_FRIEND_FLAG_ENUM_OPERATORS(CHANGE_FLAGS);
 
@@ -515,6 +522,7 @@ inline RadientSceneState::RenderableMesh RadientSceneState::MakeRenderableMesh(e
         MeshStorage.Component,
         Renderer,
         pMaterialBindings != nullptr ? &pMaterialBindings->Component : nullptr,
+        pMaterialBindings != nullptr ? pMaterialBindings->Revision : 0,
         pSkin != nullptr ? &pSkin->Component : nullptr,
         pMorph != nullptr ? &pMorph->Component : nullptr,
         WorldTransform.Matrix,
@@ -534,6 +542,36 @@ inline RadientSceneState::RenderableLight RadientSceneState::MakeRenderableLight
         Light,
         WorldTransform.Matrix,
         EffectiveVisible.Visible};
+}
+
+template <typename VisitorType, typename MissingRootVisitorType>
+void RadientSceneState::VisitEntitySubtrees(absl::Span<const RadientEntityID> Roots,
+                                            VisitorType&&                     Visitor,
+                                            MissingRootVisitorType&&          VisitMissingRoot) const
+{
+    absl::InlinedVector<entt::entity, 16> Stack;
+    for (size_t RootIndex = 0; RootIndex < Roots.size(); ++RootIndex)
+    {
+        const entt::entity RootEntity = FindEntity(Roots[RootIndex]);
+        if (RootEntity == entt::null)
+        {
+            if constexpr (!std::is_same_v<std::decay_t<MissingRootVisitorType>, std::nullptr_t>)
+                VisitMissingRoot(RootIndex);
+            continue;
+        }
+
+        Stack.push_back(RootEntity);
+        while (!Stack.empty())
+        {
+            const entt::entity Entity = Stack.back();
+            Stack.pop_back();
+            if (!Visitor(m_CoreStorages.get<EntityComponent>(Entity).ID))
+                continue;
+
+            const auto& Children = m_CoreStorages.get<HierarchyComponent>(Entity).Children;
+            Stack.insert(Stack.end(), Children.rbegin(), Children.rend());
+        }
+    }
 }
 
 template <typename CallbackType>

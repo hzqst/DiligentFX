@@ -25,6 +25,7 @@
  */
 
 #include "RadientGPUTestHelpers.hpp"
+#include "TestingEnvironment.hpp"
 #include "Assets/RadientAssetManagerImpl.hpp"
 #include "RadientTypesX.hpp"
 
@@ -63,6 +64,48 @@ Uint32 GetTextureStride(const TestTextureParams& Params)
 }
 
 } // namespace
+
+void RendererTestBase::CreateRenderer(Uint32 AtlasSize)
+{
+    GPUTestingEnvironment* const pEnv = GPUTestingEnvironment::GetInstance();
+    m_pDevice                         = pEnv->GetDevice();
+    m_pContext                        = pEnv->GetDeviceContext();
+
+    RadientEngineCreateInfo CI;
+    CI.Backend.pDevice            = m_pDevice;
+    CI.Backend.pImmediateContext  = m_pContext;
+    CI.WorkerThreadCount          = 1;
+    CI.Resources.TextureAtlasSize = AtlasSize;
+    ASSERT_EQ(CreateRadientEngine(CI, &m_pEngine), RADIENT_STATUS_OK);
+    ASSERT_EQ(m_pEngine->GetAssetManager(&m_pAssets), RADIENT_STATUS_OK);
+
+    ASSERT_EQ(m_pEngine->CreateRenderer({}, &m_pRenderer), RADIENT_STATUS_OK);
+}
+
+void RendererTestBase::TearDown()
+{
+    if (m_pAssets)
+    {
+        m_pAssets->Stop(m_pContext);
+    }
+}
+
+void RendererTestBase::AddMip(RadientTextureDataX& Data, const std::vector<Pixel>& Source)
+{
+    const RefCntAutoPtr<IRadientDataBlob> pBlob = MakeBlob(Source.data(), Source.size() * sizeof(Pixel));
+    ASSERT_NE(pBlob, nullptr);
+    Data.AddMip(pBlob);
+}
+
+RefCntAutoPtr<IRadientDataBlob> MakeBlob(const void* pData, size_t Size)
+{
+    RadientDataBlobCreateInfo CI;
+    CI.pData = pData;
+    CI.Size  = Size;
+    RefCntAutoPtr<IRadientDataBlob> pBlob;
+    EXPECT_EQ(CreateRadientDataBlob(CI, RADIENT_DATA_BLOB_STORAGE_MODE_COPY, &pBlob), RADIENT_STATUS_OK);
+    return pBlob;
+}
 
 RefCntAutoPtr<IRadientDataBlob> MakeTextureDataBlob(Uint32                   Seed,
                                                     const TestTextureParams& Params)
@@ -269,16 +312,15 @@ void ProcessUploads(IGPUUploadManager&    UploadManager,
         PumpUploadManager(UploadManager, Context);
 }
 
-RADIENT_STATUS WaitForSceneGPUResources(RadientAssetManagerImpl& AssetManager,
-                                        IRadientSceneAsset*      pScene,
-                                        IRenderDevice*           pDevice,
-                                        IDeviceContext*          pContext)
+RADIENT_STATUS WaitForSceneGPUResources(IRadientAssetManager& AssetManager,
+                                        IRadientSceneAsset*   pScene,
+                                        IDeviceContext*       pContext)
 {
     const std::chrono::steady_clock::time_point Deadline =
         std::chrono::steady_clock::now() + std::chrono::seconds{10};
     do
     {
-        const RADIENT_STATUS UpdateStatus = AssetManager.UpdateGPUResources(pDevice, pContext);
+        const RADIENT_STATUS UpdateStatus = AssetManager.UpdateGPUResources(pContext);
         if (RADIENT_FAILED(UpdateStatus))
             return UpdateStatus;
         pContext->Flush();
@@ -287,7 +329,7 @@ RADIENT_STATUS WaitForSceneGPUResources(RadientAssetManagerImpl& AssetManager,
         const RADIENT_STATUS Status = RadientAssetManagerImpl::GetSceneGPUResourceStatus(pScene);
         if (Status != RADIENT_STATUS_PENDING)
             return Status;
-        std::this_thread::sleep_for(std::chrono::milliseconds{1});
+        TestingEnvironment::YieldExecution(1);
     } while (std::chrono::steady_clock::now() < Deadline);
     return RadientAssetManagerImpl::GetSceneGPUResourceStatus(pScene);
 }
@@ -316,7 +358,7 @@ bool WaitForTextureManagerIdle(const RadientTextureAssetManagerSharedPtr& Manage
             PumpUploadManager(UploadManager, Context);
 
         // Avoid busy-waiting while asynchronous texture work is in progress.
-        std::this_thread::sleep_for(1ms);
+        TestingEnvironment::YieldExecution(1);
     } while (std::chrono::steady_clock::now() < Deadline);
 
     return IsTextureManagerIdle(Manager->GetStats());
@@ -333,7 +375,7 @@ bool WaitForPendingCopyCommandEnqueueCallbacks(const RadientTextureAssetManagerS
         if (Stats.PendingCopyCommandEnqueueCallbacks != 0)
             return true;
 
-        std::this_thread::sleep_for(1ms);
+        TestingEnvironment::YieldExecution(1);
     } while (std::chrono::steady_clock::now() < Deadline);
 
     return Manager->GetStats().PendingCopyCommandEnqueueCallbacks != 0;

@@ -44,6 +44,8 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <initializer_list>
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -200,6 +202,10 @@ public:
     RADIENT_STATUS SyncScene(RadientTesseraDrawableCache& DrawableCache,
                              const IRadientScene&         Scene)
     {
+        // Previous changes have been inspected by the test. Model the geometry
+        // pass acknowledging them before the next synchronization.
+        DrawableCache.ClearDrawableChanges();
+
         for (auto& MeshPair : Meshes)
         {
             MeshData& Data = MeshPair.second;
@@ -592,6 +598,19 @@ RadientEntityID AddReadyRenderableEntity(TestDrawableMeshProvider&    MeshProvid
     return Entity;
 }
 
+RadientDrawListType GetExpectedDrawListType(GLTF::Material::ALPHA_MODE AlphaMode)
+{
+    switch (AlphaMode)
+    {
+        case GLTF::Material::ALPHA_MODE_OPAQUE: return RadientDrawListType::Opaque;
+        case GLTF::Material::ALPHA_MODE_MASK: return RadientDrawListType::Masked;
+        case GLTF::Material::ALPHA_MODE_BLEND: return RadientDrawListType::Transparent;
+        default:
+            ADD_FAILURE() << "Unexpected alpha mode";
+            return RadientDrawListType::Opaque;
+    }
+}
+
 bool DrawableSlotMatchesPrimitive(const RadientDrawableSlot& Slot,
                                   const GLTF::Model&         Model,
                                   const GLTF::Primitive&     Primitive,
@@ -608,7 +627,7 @@ bool DrawableSlotMatchesPrimitive(const RadientDrawableSlot& Slot,
         Slot.IsInDrawList() &&
         Slot.IsIndexed == IsIndexed &&
         Slot.IndexType == VT_UINT32 &&
-        Slot.AlphaMode == static_cast<PBR_Renderer::ALPHA_MODE>(AlphaMode) &&
+        Slot.DrawListType == GetExpectedDrawListType(AlphaMode) &&
         Slot.VertexAttribFlags == VertexAttribFlags &&
         Slot.FirstIndexLocation == FirstIndexLocation &&
         Slot.BaseVertex == BaseVertex &&
@@ -625,7 +644,7 @@ void ExpectDrawListMatchesPrimitives(const RadientTesseraDrawableCache&  Cache,
                                      Uint32                              BaseVertex         = 3)
 {
     const RadientDrawList::ItemListType& Items =
-        Cache.GetDrawList(static_cast<PBR_Renderer::ALPHA_MODE>(AlphaMode)).GetItems();
+        Cache.GetDrawList(GetExpectedDrawListType(AlphaMode)).GetItems();
 
     struct ExpectedDrawable
     {
@@ -690,7 +709,7 @@ void ExpectDrawListsForEntities(const RadientTesseraDrawableCache&  Cache,
 const RadientDrawableSlot* GetFirstDrawableSlot(const RadientTesseraDrawableCache& Cache)
 {
     const RadientDrawList::ItemListType& Items =
-        Cache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItems();
+        Cache.GetDrawList(RadientDrawListType::Opaque).GetItems();
     EXPECT_FALSE(Items.empty());
     if (Items.empty())
         return nullptr;
@@ -703,9 +722,9 @@ std::vector<const RadientDrawableSlot*> GetDrawableSlotsForEntity(
     RadientEntityID                    Entity)
 {
     std::vector<const RadientDrawableSlot*> Slots;
-    for (Uint32 AlphaMode = 0; AlphaMode < PBR_Renderer::ALPHA_MODE_NUM_MODES; ++AlphaMode)
+    for (size_t Index = 0; Index < static_cast<size_t>(RadientDrawListType::Count); ++Index)
     {
-        const auto& Items = Cache.GetDrawList(static_cast<PBR_Renderer::ALPHA_MODE>(AlphaMode)).GetItems();
+        const RadientDrawList::ItemListType& Items = Cache.GetDrawList(static_cast<RadientDrawListType>(Index)).GetItems();
         for (const RadientDrawItem& Item : Items)
         {
             const RadientDrawableSlot* pSlot = Cache.GetDrawableSlot(Item.DrawableID);
@@ -714,6 +733,35 @@ std::vector<const RadientDrawableSlot*> GetDrawableSlotsForEntity(
         }
     }
     return Slots;
+}
+
+// Match consecutive mesh primitives by their original indices and draw ranges
+// in the expected materials' alpha draw lists.
+void ExpectPrimitiveMaterials(const RadientTesseraDrawableCache&        Cache,
+                              const GLTF::Model&                        Model,
+                              const TestDrawableMeshProvider::MeshData& Mesh,
+                              RadientEntityID                           Entity,
+                              std::initializer_list<Uint32>             MaterialIds,
+                              Uint32                                    FirstPrimitive = 0)
+{
+    ASSERT_EQ(GetDrawableSlotsForEntity(Cache, Entity).size(), MaterialIds.size());
+    Uint32 PrimitiveIndex = FirstPrimitive;
+    for (Uint32 MaterialId : MaterialIds)
+    {
+        SCOPED_TRACE(PrimitiveIndex);
+        const GLTF::Primitive&               Primitive = Model.Meshes[0].Primitives[PrimitiveIndex];
+        const GLTF::Material::ALPHA_MODE     AlphaMode = static_cast<GLTF::Material::ALPHA_MODE>(Model.Materials[MaterialId].Attribs.AlphaMode);
+        const RadientDrawList::ItemListType& Items =
+            Cache.GetDrawList(GetExpectedDrawListType(AlphaMode)).GetItems();
+        const auto It = std::find_if(Items.begin(), Items.end(), [&](const RadientDrawItem& Item) {
+            const RadientDrawableSlot* pSlot = Cache.GetDrawableSlot(Item.DrawableID);
+            return pSlot != nullptr && pSlot->PrimitiveIndex == PrimitiveIndex &&
+                DrawableSlotMatchesPrimitive(*pSlot, Model, Primitive, Entity, AlphaMode);
+        });
+        ASSERT_NE(It, Items.end());
+        EXPECT_EQ(Cache.GetDrawableSlot(It->DrawableID)->MaterialData.Get(), Mesh.MaterialData[MaterialId].Get());
+        ++PrimitiveIndex;
+    }
 }
 
 void ExpectCachedSceneReferences(const RadientTesseraDrawableCache& Cache,
@@ -747,7 +795,7 @@ const RadientDrawableSlot* FindDrawableSlotByFirstElement(const RadientTesseraDr
                                                           Uint32                             FirstElement)
 {
     const RadientDrawList::ItemListType& Items =
-        Cache.GetDrawList(static_cast<PBR_Renderer::ALPHA_MODE>(AlphaMode)).GetItems();
+        Cache.GetDrawList(GetExpectedDrawListType(AlphaMode)).GetItems();
     for (const RadientDrawItem& Item : Items)
     {
         const RadientDrawableSlot* pSlot = Cache.GetDrawableSlot(Item.DrawableID);
@@ -836,9 +884,9 @@ TEST(RadientTesseraDrawableCacheTest, SyncEmptyScene)
     // The drawable cache should remain completely empty.
     EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
     EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Opaque).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Masked).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Transparent).IsEmpty());
     EXPECT_TRUE(DrawableCache.GetLightList().IsEmpty());
     EXPECT_EQ(DrawableCache.PrepareSkinningData(1), RADIENT_STATUS_NO_CHANGE);
     EXPECT_EQ(DrawableCache.PrepareMorphTargetData(1), RADIENT_STATUS_NO_CHANGE);
@@ -872,9 +920,9 @@ TEST(RadientTesseraDrawableCacheTest, SyncEmptyScene)
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     EXPECT_EQ(DrawableCache.GetDrawableChanges().size(), 6u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 2u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 2u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 2u);
     EXPECT_FALSE(DrawableCache.GetDrawLists().IsEmpty());
     EXPECT_EQ(DrawableCache.PrepareMorphTargetData(2), RADIENT_STATUS_NO_CHANGE);
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity}, GLTF::Material::ALPHA_MODE_OPAQUE);
@@ -899,14 +947,80 @@ TEST(RadientTesseraDrawableCacheTest, SyncEmptyScene)
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(DrawableCache.GetDrawableChanges().size(), 6u);
     EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Opaque).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Masked).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Transparent).IsEmpty());
 
     for (const RadientDrawableChange& Change : DrawableCache.GetDrawableChanges())
         EXPECT_EQ(Change.Type, RadientDrawableChangeType::Removed);
 
     pScene->ClearPendingRenderChanges();
+}
+
+// Failed frame preparation leaves changes unconsumed. They must survive later
+// synchronizations, including removal and reuse of the same drawable slot.
+TEST(RadientTesseraDrawableCacheTest, RetainsDrawableChangesUntilConsumed)
+{
+    TestDrawableMeshProvider        MeshProvider;
+    RadientTesseraDrawableCache     DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl> pScene = RadientSceneImpl::Create();
+    ASSERT_NE(pScene, nullptr);
+
+    RefCntAutoPtr<IThreadPool>                   pThreadPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    std::unique_ptr<RadientTesseraMaterialCache> pMaterialCache = MakeDrawableMaterialCache();
+    ASSERT_NE(pThreadPool, nullptr);
+    const RadientTesseraMaterialResolveContext MaterialContext{*pThreadPool, pMaterialCache.get()};
+
+    GLTF::Model Model;
+    InitSinglePrimitiveTestModel(Model);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://unconsumed-drawable-changes", 1);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
+    MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
+    const RadientTesseraMaterialResolveResult Material =
+        pMaterialCache->Resolve(*pThreadPool, MeshProvider.Meshes.at(pMesh).Materials[0]);
+    ASSERT_TRUE(Material.Data);
+    ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(PrepareDrawableMaterialCache(*pMaterialCache), RADIENT_STATUS_OK);
+
+    const RadientEntityID Entity = AddRenderableEntity(*pWriter, pMesh);
+    ASSERT_NE(Entity, InvalidRadientEntityID);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    ASSERT_EQ(DrawableCache.GetDrawableChanges().size(), 1u);
+    const RadientDrawableID DrawableID = DrawableCache.GetDrawableChanges()[0].DrawableID;
+    pScene->ClearPendingRenderChanges();
+
+    // Use the cache directly: the provider's helper acknowledges prior changes.
+    EXPECT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_NO_CHANGE);
+    ExpectDrawableChangeCounts(DrawableCache, 1u, 0u, 0u);
+
+    ASSERT_EQ(pWriter->DestroyEntity(Entity), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    ExpectDrawableChangeCounts(DrawableCache, 1u, 1u, 0u);
+    EXPECT_EQ(DrawableCache.GetDrawableSlot(DrawableID), nullptr);
+    EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
+    pScene->ClearPendingRenderChanges();
+
+    const RadientEntityID Replacement = AddRenderableEntity(*pWriter, pMesh);
+    ASSERT_NE(Replacement, InvalidRadientEntityID);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    const std::vector<RadientDrawableChange>& Changes = DrawableCache.GetDrawableChanges();
+    ASSERT_EQ(Changes.size(), 3u);
+    EXPECT_EQ(Changes[0].Type, RadientDrawableChangeType::Added);
+    EXPECT_EQ(Changes[1].Type, RadientDrawableChangeType::Removed);
+    EXPECT_EQ(Changes[2].Type, RadientDrawableChangeType::Added);
+    for (const RadientDrawableChange& Change : Changes)
+        EXPECT_EQ(Change.DrawableID, DrawableID);
+    const RadientDrawableSlot* pSlot = DrawableCache.GetDrawableSlot(DrawableID);
+    ASSERT_NE(pSlot, nullptr);
+    EXPECT_EQ(pSlot->Entity, Replacement);
+    pScene->ClearPendingRenderChanges();
+
+    DrawableCache.ClearDrawableChanges();
+    MeshProvider.NumCalls = 0;
+    EXPECT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_NO_CHANGE);
+    EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
+    EXPECT_EQ(MeshProvider.NumCalls, 0u);
 }
 
 TEST(RadientTesseraDrawableCacheTest, DetectsClearedRenderableMeshChangesBeforeSync)
@@ -1035,7 +1149,7 @@ TEST(RadientTesseraDrawableCacheTest, PrimitiveGeometryIndexSelectsDrawableGeome
 
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     ExpectDrawableChangeCounts(DrawableCache, 2u, 0u, 0u);
-    ASSERT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 2u);
+    ASSERT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 2u);
 
     const RadientDrawableSlot* pGeometry0Slot =
         FindDrawableSlotByFirstElement(DrawableCache, GLTF::Material::ALPHA_MODE_OPAQUE, 0);
@@ -1099,9 +1213,9 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshCanFail)
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
     EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Opaque).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Masked).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Transparent).IsEmpty());
 
     // Failed mesh resolution is not retried without a new scene-side change.
     MeshProvider.NumCalls = 0;
@@ -1215,7 +1329,7 @@ TEST(RadientTesseraDrawableCacheTest, MaterialProcessingDefersAndSharesDrawables
     EXPECT_FALSE(DrawableCache.HasPendingRenderables());
 
     const RadientDrawList::ItemListType& Items =
-        DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItems();
+        DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItems();
     ASSERT_EQ(Items.size(), 2u);
 
     const RadientDrawableSlot* pSlot0 = DrawableCache.GetDrawableSlot(Items[0].DrawableID);
@@ -1225,6 +1339,82 @@ TEST(RadientTesseraDrawableCacheTest, MaterialProcessingDefersAndSharesDrawables
     ASSERT_TRUE(pSlot0->MaterialData);
     ASSERT_TRUE(pSlot1->MaterialData);
     EXPECT_EQ(pSlot0->MaterialData.Get(), pSlot1->MaterialData.Get());
+}
+
+TEST(RadientTesseraDrawableCacheTest, RetainsFailedMaterialWhileSiblingIsPending)
+{
+    TestDrawableMeshProvider                     MeshProvider;
+    RadientTesseraDrawableCache                  DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl>              pScene         = RadientSceneImpl::Create();
+    RefCntAutoPtr<IThreadPool>                   pThreadPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    std::unique_ptr<RadientTesseraMaterialCache> pMaterialCache = MakeDrawableMaterialCache();
+    ASSERT_NE(pScene, nullptr);
+    ASSERT_NE(pThreadPool, nullptr);
+
+    const RadientTesseraMaterialResolveContext MaterialContext{*pThreadPool, pMaterialCache.get()};
+    RefCntAutoPtr<IRadientMeshAsset>           pMesh   = MakeTestMeshAsset("mesh://drawable-cache-failed-pending-materials", 1);
+    RefCntAutoPtr<IRadientSceneWriter>         pWriter = RadientSceneWriterImpl::Create(pScene);
+
+    GLTF::Model Model;
+    InitSinglePrimitiveTestModel(Model);
+    Model.Materials.resize(2);
+    Model.Meshes[0].Primitives.emplace_back(MakePrimitive(3, 3, 0, 0, 1));
+    MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
+    ASSERT_NE(AddRenderableEntity(*pWriter, pMesh), InvalidRadientEntityID);
+
+    // Synchronize directly: the provider's convenience helper retains material
+    // data itself and would hide a missing pending-renderable reference.
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    ASSERT_EQ(pThreadPool->GetQueueSize(), 2u);
+    EXPECT_TRUE(DrawableCache.HasPendingRenderables());
+    pScene->ClearPendingRenderChanges();
+
+    // Only one material finishes processing. Its terminal SRB failure must
+    // survive while the other material's task remains queued.
+    ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(pThreadPool->GetQueueSize(), 1u);
+    Uint32     ResolveCount          = 0;
+    Uint32     CreateCount           = 0;
+    const auto PrepareFailedTextures = [&]() {
+        return pMaterialCache->Prepare(
+            1,
+            0,
+            ~Uint64{0},
+            [&ResolveCount](const RadientMaterialTextureSRBSlot&) {
+                ++ResolveCount;
+                return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_NOT_FOUND, nullptr};
+            },
+            [&CreateCount](ITextureView* const*, Uint32) {
+                ++CreateCount;
+                return Testing::MakeTestShaderResourceBinding();
+            });
+    };
+    ASSERT_EQ(PrepareFailedTextures(), RADIENT_STATUS_OK);
+    ASSERT_GT(ResolveCount, 0u);
+    const Uint32 InitialResolveCount = ResolveCount;
+
+    for (Uint32 SyncIndex = 0; SyncIndex < 2; ++SyncIndex)
+    {
+        ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+        EXPECT_TRUE(DrawableCache.HasPendingRenderables());
+        EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
+        ASSERT_EQ(pThreadPool->GetQueueSize(), 1u);
+        ASSERT_EQ(PrepareFailedTextures(), RADIENT_STATUS_OK);
+        EXPECT_EQ(ResolveCount, InitialResolveCount);
+    }
+
+    // The second material uses the same texture recipe and inherits its
+    // retained failure. Neither material is published or rescheduled.
+    ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(PrepareFailedTextures(), RADIENT_STATUS_OK);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+    EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+    EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
+    EXPECT_EQ(ResolveCount, InitialResolveCount);
+    EXPECT_EQ(CreateCount, 0u);
+    EXPECT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_NO_CHANGE);
 }
 
 TEST(RadientTesseraDrawableCacheTest, RenderableMayBeRemovedWhileMaterialProcessingIsPending)
@@ -1421,9 +1611,9 @@ TEST(RadientTesseraDrawableCacheTest, SharedPendingMeshExpandsForMultipleEntitie
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 2u);
     EXPECT_EQ(DrawableCache.GetDrawableChanges().size(), 12u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 4u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 4u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 4u);
 
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity0, Entity1}, GLTF::Material::ALPHA_MODE_OPAQUE);
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity0, Entity1}, GLTF::Material::ALPHA_MODE_MASK);
@@ -1433,7 +1623,7 @@ TEST(RadientTesseraDrawableCacheTest, SharedPendingMeshExpandsForMultipleEntitie
         EXPECT_EQ(Change.Type, RadientDrawableChangeType::Added);
 
     // Removing one entity should remove only its six drawable slots. The other
-    // entity keeps two drawables in each alpha-mode list.
+    // entity keeps two drawables in each draw list.
     EXPECT_EQ(pWriter->DestroyEntity(Entity0), RADIENT_STATUS_OK);
     EXPECT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
 
@@ -1441,9 +1631,9 @@ TEST(RadientTesseraDrawableCacheTest, SharedPendingMeshExpandsForMultipleEntitie
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 0u);
     EXPECT_EQ(DrawableCache.GetDrawableChanges().size(), 6u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 2u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 2u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 2u);
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity1}, GLTF::Material::ALPHA_MODE_OPAQUE);
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity1}, GLTF::Material::ALPHA_MODE_MASK);
     ExpectDrawListMatchesPrimitives(DrawableCache, Model, {Entity1}, GLTF::Material::ALPHA_MODE_BLEND);
@@ -1462,9 +1652,9 @@ TEST(RadientTesseraDrawableCacheTest, SharedPendingMeshExpandsForMultipleEntitie
     EXPECT_EQ(MeshProvider.NumCalls, 0u);
     EXPECT_EQ(DrawableCache.GetDrawableChanges().size(), 6u);
     EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).IsEmpty());
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Opaque).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Masked).IsEmpty());
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Transparent).IsEmpty());
 
     for (const RadientDrawableChange& Change : DrawableCache.GetDrawableChanges())
         EXPECT_EQ(Change.Type, RadientDrawableChangeType::Removed);
@@ -1524,6 +1714,60 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshUsesLatestRendererWhe
     }
 }
 
+// Two entities share a mesh. Only the entity with overrides should change
+// primitive materials and draw lists, including for a primitive with no mesh material.
+TEST(RadientTesseraDrawableCacheTest, ExpandsSharedMeshWithPerEntityMaterialBindings)
+{
+    TestDrawableMeshProvider           MeshProvider;
+    RadientTesseraDrawableCache        DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl>    pScene  = RadientSceneImpl::Create();
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://drawable-cache-per-entity-bindings", 1);
+
+    GLTF::Model Model;
+    InitTestModel(Model);
+    MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
+    const TestDrawableMeshProvider::MeshData& Mesh = MeshProvider.Meshes.at(pMesh);
+    MeshProvider.SetPrimitiveMaterialAsset(pMesh, 5, nullptr);
+    const RadientEntityID Original = AddRenderableEntity(*pWriter, pMesh);
+    const RadientEntityID Preview  = AddRenderableEntity(*pWriter, pMesh);
+
+    // The final entry for a primitive wins. A null entry restores the mesh
+    // material. An override can also supply a material for an unassigned primitive.
+    const RadientMaterialBinding Bindings[] = {
+        {5, Mesh.Materials[0]}, {1, Mesh.Materials[1]}, {2, Mesh.Materials[2]}, {99, Mesh.Materials[1]}, {1, Mesh.Materials[2]}, {2, nullptr}};
+    ASSERT_EQ(pWriter->SetMaterialBindings(Preview, {Bindings, std::size(Bindings)}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Original, {0, 0, 1, 1, 2});
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, 2, 1, 1, 2, 0});
+    pScene->ClearPendingRenderChanges();
+
+    // Clearing drops the unassigned primitive. A pending replacement keeps
+    // the current drawables until the retry can add that primitive again.
+    ASSERT_EQ(pWriter->SetMaterialBindings(Preview, {}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, 0, 1, 1, 2});
+    pScene->ClearPendingRenderChanges();
+
+    MeshProvider.SetMeshStatus(pMesh, RADIENT_STATUS_PENDING);
+    ASSERT_EQ(pWriter->SetMaterialBindings(Preview, {Bindings, std::size(Bindings)}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    EXPECT_TRUE(DrawableCache.HasPendingRenderables());
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, 0, 1, 1, 2});
+    pScene->ClearPendingRenderChanges();
+
+    MeshProvider.SetMeshStatus(pMesh, RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, 2, 1, 1, 2, 0});
+}
+
+// Bind a different material while the mesh is pending. Its first drawables
+// should use the new material and the corresponding alpha draw list.
 TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshAcceptsMaterialBindingsBeforeReady)
 {
     TestDrawableMeshProvider        MeshProvider;
@@ -1535,9 +1779,8 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshAcceptsMaterialBindin
     GLTF::Model Model;
     InitTestModel(Model);
 
-    RefCntAutoPtr<IRadientMeshAsset>     pMesh     = MakeTestMeshAsset("mesh://drawable-cache-pending-bindings-change", 1);
-    RefCntAutoPtr<IRadientMaterialAsset> pMaterial = MakeTestMaterialAsset("material://drawable-cache-pending-bindings-change", 1);
-    RefCntAutoPtr<IRadientSceneWriter>   pWriter   = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://drawable-cache-pending-bindings-change", 1);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
     MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_PENDING);
 
     const RadientEntityID Entity = AddRenderableEntity(*pWriter, pMesh);
@@ -1555,7 +1798,7 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshAcceptsMaterialBindin
     // create drawables early or lose the pending renderable.
     RadientMaterialBinding Binding;
     Binding.PrimitiveIndex = 2;
-    Binding.pMaterial      = pMaterial;
+    Binding.pMaterial      = MeshProvider.Meshes.at(pMesh).Materials[2];
 
     RadientMaterialBindingsComponent Bindings;
     Bindings.pBindings    = &Binding;
@@ -1568,7 +1811,8 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshAcceptsMaterialBindin
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     ExpectDrawableChangeCounts(DrawableCache, 6u, 0u, 0u);
-    ExpectDrawListsForEntities(DrawableCache, Model, {Entity});
+    // The override moves primitive 2 from the masked list to the blend list.
+    ExpectPrimitiveMaterials(DrawableCache, Model, MeshProvider.Meshes.at(pMesh), Entity, {0, 0, 2, 1, 2, 2});
 }
 
 TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshChangeExpandsNewMeshOnly)
@@ -1626,10 +1870,73 @@ TEST(RadientTesseraDrawableCacheTest, PendingRenderableMeshChangeExpandsNewMeshO
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     EXPECT_EQ(MeshProvider.pLastMesh, pMesh1);
     ExpectDrawableChangeCounts(DrawableCache, 4u, 0u, 0u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 1u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 1u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 1u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 1u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 2u);
     ExpectDrawListsForEntities(DrawableCache, AlternateModel, {Entity}, NewVertexAttribFlags, NewFirstIndexLocation, NewBaseVertex);
+}
+
+// Replacing a pending mesh must reuse the entity's retry entry. Otherwise every
+// replacement adds another resolution attempt to all subsequent synchronizations.
+TEST(RadientTesseraDrawableCacheTest, PendingMeshReplacementsDoNotAccumulateRetries)
+{
+    TestDrawableMeshProvider        MeshProvider;
+    RadientTesseraDrawableCache     DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl> pScene = RadientSceneImpl::Create();
+    ASSERT_NE(pScene, nullptr);
+
+    GLTF::Model Model;
+    InitTestModel(Model);
+    GLTF::Model AlternateModel;
+    InitAlternateTestModel(AlternateModel);
+
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh0  = MakeTestMeshAsset("mesh://pending-replacement-0", 1);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh1  = MakeTestMeshAsset("mesh://pending-replacement-1", 1);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
+    MeshProvider.RegisterMesh(pMesh0, Model, RADIENT_STATUS_PENDING);
+    MeshProvider.RegisterMesh(pMesh1, AlternateModel, RADIENT_STATUS_PENDING);
+    const RadientEntityID Entity = AddRenderableEntity(*pWriter, pMesh0);
+    ASSERT_NE(Entity, InvalidRadientEntityID);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    ASSERT_TRUE(DrawableCache.HasPendingRenderables());
+    pScene->ClearPendingRenderChanges();
+
+    for (Uint32 Replacement = 0; Replacement < 32; ++Replacement)
+    {
+        SCOPED_TRACE(Replacement);
+        RadientMeshComponent Mesh;
+        Mesh.pMesh = (Replacement % 2) == 0 ? pMesh1.RawPtr() : pMesh0.RawPtr();
+        ASSERT_EQ(pWriter->SetMesh(Entity, Mesh), RADIENT_STATUS_OK);
+        ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+
+        // Check both the replacement sync and the unchanged retry that follows.
+        for (Uint32 Sync = 0; Sync < 2; ++Sync)
+        {
+            SCOPED_TRACE(Sync);
+            MeshProvider.NumCalls = 0;
+            ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+            EXPECT_EQ(MeshProvider.NumCalls, 1u);
+            EXPECT_EQ(MeshProvider.pLastMesh, Mesh.pMesh);
+            EXPECT_TRUE(DrawableCache.HasPendingRenderables());
+            EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
+            EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
+            pScene->ClearPendingRenderChanges();
+        }
+    }
+
+    // The last replacement selected mesh 0; mesh 1 remains pending.
+    MeshProvider.SetMeshStatus(pMesh0, RADIENT_STATUS_OK);
+    MeshProvider.NumCalls = 0;
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    EXPECT_EQ(MeshProvider.NumCalls, 1u);
+    EXPECT_EQ(MeshProvider.pLastMesh, pMesh0);
+    EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+    ExpectDrawableChangeCounts(DrawableCache, 6u, 0u, 0u);
+    ExpectDrawListsForEntities(DrawableCache, Model, {Entity});
+
+    MeshProvider.NumCalls = 0;
+    EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_NO_CHANGE);
+    EXPECT_EQ(MeshProvider.NumCalls, 0u);
 }
 
 TEST(RadientTesseraDrawableCacheTest, MeshChangeRebuildsDrawablePrimitives)
@@ -1678,9 +1985,9 @@ TEST(RadientTesseraDrawableCacheTest, MeshChangeRebuildsDrawablePrimitives)
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     EXPECT_EQ(MeshProvider.pLastMesh, pMesh1);
     ExpectDrawableChangeCounts(DrawableCache, 4u, 6u, 0u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 1u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 1u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 2u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 1u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 1u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 2u);
     ExpectDrawListsForEntities(DrawableCache, AlternateModel, {Entity}, NewVertexAttribFlags, NewFirstIndexLocation, NewBaseVertex);
 }
 
@@ -1709,9 +2016,9 @@ TEST(RadientTesseraDrawableCacheTest, MeshExpansionSkipsInvalidPrimitives)
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 1u);
     ExpectDrawableChangeCounts(DrawableCache, 2u, 0u, 0u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 1u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 1u);
-    EXPECT_TRUE(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).IsEmpty());
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 1u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 1u);
+    EXPECT_TRUE(DrawableCache.GetDrawList(RadientDrawListType::Transparent).IsEmpty());
     ExpectDrawListsForEntities(DrawableCache, Model, {Entity});
 }
 
@@ -1754,6 +2061,163 @@ TEST(RadientTesseraDrawableCacheTest, RendererChangeUpdatesExistingDrawableSlots
     }
 }
 
+// Each renderer selects its own draw range on a shared mesh. Switching the
+// preview must preserve mesh-relative material bindings and the other renderer.
+TEST(RadientTesseraDrawableCacheTest, PrimitiveSelectionChangesPerRenderer)
+{
+    TestDrawableMeshProvider           MeshProvider;
+    RadientTesseraDrawableCache        DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl>    pScene  = RadientSceneImpl::Create();
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://drawable-cache-primitive-selection", 1);
+    GLTF::Model                        Model;
+    InitTestModel(Model);
+    MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
+    const TestDrawableMeshProvider::MeshData& Mesh    = MeshProvider.Meshes.at(pMesh);
+    const RadientEntityID                     Preview = AddReadyRenderableEntity(MeshProvider, DrawableCache, *pScene, *pWriter, pMesh);
+    const RadientEntityID                     Other   = AddRenderableEntity(*pWriter, pMesh);
+
+    RadientMeshRendererComponent Renderer;
+    Renderer.PrimitiveIndex = 2;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Other, Renderer), RADIENT_STATUS_OK);
+    const RadientMaterialBinding Binding{3, Mesh.Materials[2]};
+    ASSERT_EQ(pWriter->SetMaterialBindings(Preview, {&Binding, 1}), RADIENT_STATUS_OK);
+
+    const auto Sync = [&]() {
+        ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+        ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+        EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+        ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Other, {1}, 2);
+        pScene->ClearPendingRenderChanges();
+    };
+
+    Renderer.PrimitiveIndex = 3;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Preview, Renderer), RADIENT_STATUS_OK);
+    Sync();
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {2}, 3);
+
+    // Removing the override moves the selected primitive from blend to mask.
+    ASSERT_EQ(pWriter->RemoveComponent(Preview, RADIENT_COMPONENT_TYPE_MATERIAL_BINDINGS), RADIENT_STATUS_OK);
+    Sync();
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {1}, 3);
+
+    Renderer.PrimitiveIndex = 0;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Preview, Renderer), RADIENT_STATUS_OK);
+    Sync();
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0});
+
+    Renderer.PrimitiveIndex = static_cast<Uint32>(Mesh.Mesh.Primitives.size());
+    ASSERT_EQ(pWriter->SetMeshRenderer(Preview, Renderer), RADIENT_STATUS_OK);
+    Sync();
+    EXPECT_TRUE(GetDrawableSlotsForEntity(DrawableCache, Preview).empty());
+
+    Renderer.PrimitiveIndex = RADIENT_ALL_PRIMITIVES;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Preview, Renderer), RADIENT_STATUS_OK);
+    Sync();
+    ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, 0, 1, 1, 2, 2});
+}
+
+TEST(RadientTesseraDrawableCacheTest, PrimitiveSelectionReusesReadyAndPendingMaterials)
+{
+    for (bool SwitchBeforeRetry : {false, true})
+    {
+        SCOPED_TRACE(SwitchBeforeRetry);
+        TestDrawableMeshProvider                     MeshProvider;
+        RadientTesseraDrawableCache                  DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+        RefCntAutoPtr<RadientSceneImpl>              pScene         = RadientSceneImpl::Create();
+        RefCntAutoPtr<IRadientSceneWriter>           pWriter        = RadientSceneWriterImpl::Create(pScene);
+        RefCntAutoPtr<IRadientMeshAsset>             pMesh          = MakeTestMeshAsset("mesh://drawable-cache-switch-material", 1);
+        RefCntAutoPtr<IThreadPool>                   pThreadPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+        std::unique_ptr<RadientTesseraMaterialCache> pMaterialCache = MakeDrawableMaterialCache();
+        const RadientTesseraMaterialResolveContext   MaterialContext{*pThreadPool, pMaterialCache.get()};
+        GLTF::Model                                  Model;
+        InitTestModel(Model);
+        MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
+        const RadientEntityID Entity = AddRenderableEntity(*pWriter, pMesh);
+
+        // Sync directly so the test provider doesn't retain extra material handles.
+        ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+        pScene->ClearPendingRenderChanges();
+        ASSERT_EQ(pThreadPool->GetQueueSize(), 3u);
+        const auto ProcessTasks = [&]() {
+            while (pThreadPool->GetQueueSize() != 0)
+                ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+        };
+        ProcessTasks();
+        ASSERT_EQ(PrepareDrawableMaterialCache(*pMaterialCache), RADIENT_STATUS_OK);
+
+        // Either the pending handles or the expanded drawables are the only owners.
+        if (!SwitchBeforeRetry)
+        {
+            ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+            ASSERT_EQ(GetDrawableSlotsForEntity(DrawableCache, Entity).size(), 6u);
+        }
+
+        // Primitives 0 and 1 share a material but have different draw ranges.
+        for (Uint32 Index : {0u, 1u, 0u})
+        {
+            SCOPED_TRACE(Index);
+            RadientMeshRendererComponent Renderer;
+            Renderer.PrimitiveIndex = Index;
+            ASSERT_EQ(pWriter->SetMeshRenderer(Entity, Renderer), RADIENT_STATUS_OK);
+            ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+            ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+            pScene->ClearPendingRenderChanges();
+            EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+            EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+            const auto Slots = GetDrawableSlotsForEntity(DrawableCache, Entity);
+            EXPECT_EQ(Slots.size(), 1u);
+            if (Slots.empty())
+            {
+                ProcessTasks();
+                break;
+            }
+            EXPECT_EQ(Slots.front()->PrimitiveIndex, Index);
+            EXPECT_TRUE(DrawableSlotMatchesPrimitive(*Slots.front(), Model, Model.Meshes[0].Primitives[Index], Entity, GLTF::Material::ALPHA_MODE_OPAQUE));
+        }
+    }
+}
+
+// When selection changes on a pending mesh, only the latest primitive should
+// queue material work and become drawable once that material is ready.
+TEST(RadientTesseraDrawableCacheTest, PendingMeshResolvesOnlySelectedPrimitiveMaterial)
+{
+    TestDrawableMeshProvider                     MeshProvider;
+    RadientTesseraDrawableCache                  DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl>              pScene         = RadientSceneImpl::Create();
+    RefCntAutoPtr<IRadientSceneWriter>           pWriter        = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>             pMesh          = MakeTestMeshAsset("mesh://drawable-cache-pending-primitive", 1);
+    RefCntAutoPtr<IThreadPool>                   pThreadPool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    std::unique_ptr<RadientTesseraMaterialCache> pMaterialCache = MakeDrawableMaterialCache();
+    const RadientTesseraMaterialResolveContext   MaterialContext{*pThreadPool, pMaterialCache.get()};
+    GLTF::Model                                  Model;
+    InitTestModel(Model);
+    MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_PENDING);
+    const RadientEntityID Entity = AddRenderableEntity(*pWriter, pMesh);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    ASSERT_TRUE(DrawableCache.HasPendingRenderables());
+    pScene->ClearPendingRenderChanges();
+
+    RadientMeshRendererComponent Renderer;
+    Renderer.PrimitiveIndex = 5;
+    ASSERT_EQ(pWriter->SetMeshRenderer(Entity, Renderer), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    MeshProvider.SetMeshStatus(pMesh, RADIENT_STATUS_OK);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    EXPECT_TRUE(DrawableCache.GetDrawLists().IsEmpty());
+    ASSERT_EQ(pThreadPool->GetQueueSize(), 1u);
+    pScene->ClearPendingRenderChanges();
+
+    ASSERT_TRUE(pThreadPool->ProcessTask(0, false));
+    ASSERT_EQ(PrepareDrawableMaterialCache(*pMaterialCache), RADIENT_STATUS_OK);
+    ASSERT_EQ(DrawableCache.SyncScene(*pScene, MaterialContext), RADIENT_STATUS_OK);
+    EXPECT_FALSE(DrawableCache.HasPendingRenderables());
+    const std::vector<const RadientDrawableSlot*> Slots = GetDrawableSlotsForEntity(DrawableCache, Entity);
+    ASSERT_EQ(Slots.size(), 1u);
+    EXPECT_EQ(Slots[0]->PrimitiveIndex, 5u);
+    EXPECT_TRUE(DrawableSlotMatchesPrimitive(*Slots[0], Model, Model.Meshes[0].Primitives[5], Entity, GLTF::Material::ALPHA_MODE_BLEND));
+}
+
 TEST(RadientTesseraDrawableCacheTest, RemovingMiddleRenderableRepairsDrawListIndices)
 {
     TestDrawableMeshProvider        MeshProvider;
@@ -1786,48 +2250,47 @@ TEST(RadientTesseraDrawableCacheTest, RemovingMiddleRenderableRepairsDrawListInd
     EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(MeshProvider.NumCalls, 0u);
     ExpectDrawableChangeCounts(DrawableCache, 0u, 6u, 0u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 4u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 4u);
-    EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 4u);
+    EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 4u);
     ExpectDrawListsForEntities(DrawableCache, Model, {Entity0, Entity2});
 }
 
+// Replace and clear a live override. The edited primitive follows its material's
+// alpha mode while the other instance keeps its authored materials.
 TEST(RadientTesseraDrawableCacheTest, MaterialBindingsChangeUpdatesExistingDrawableSlots)
 {
-    TestDrawableMeshProvider        MeshProvider;
-    RadientTesseraDrawableCache     DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
-    RefCntAutoPtr<RadientSceneImpl> pScene = RadientSceneImpl::Create();
-
-    ASSERT_NE(pScene, nullptr);
-
-    GLTF::Model Model;
+    TestDrawableMeshProvider           MeshProvider;
+    RadientTesseraDrawableCache        DrawableCache{MeshProvider.GetJointBuffer(), &MeshProvider};
+    RefCntAutoPtr<RadientSceneImpl>    pScene  = RadientSceneImpl::Create();
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://drawable-cache-material-bindings-change", 1);
+    GLTF::Model                        Model;
     InitTestModel(Model);
-
-    RefCntAutoPtr<IRadientMeshAsset>     pMesh     = MakeTestMeshAsset("mesh://drawable-cache-material-bindings-change", 1);
-    RefCntAutoPtr<IRadientMaterialAsset> pMaterial = MakeTestMaterialAsset("material://drawable-cache-material-bindings-change", 1);
-    RefCntAutoPtr<IRadientSceneWriter>   pWriter   = RadientSceneWriterImpl::Create(pScene);
     MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
-    const RadientEntityID Entity = AddReadyRenderableEntity(MeshProvider, DrawableCache, *pScene, *pWriter, pMesh);
-    ASSERT_NE(Entity, InvalidRadientEntityID);
+    const TestDrawableMeshProvider::MeshData& Mesh     = MeshProvider.Meshes.at(pMesh);
+    const RadientEntityID                     Original = AddReadyRenderableEntity(MeshProvider, DrawableCache, *pScene, *pWriter, pMesh);
+    const RadientEntityID                     Preview  = AddReadyRenderableEntity(MeshProvider, DrawableCache, *pScene, *pWriter, pMesh);
 
-    // Material bindings are renderable metadata. They should mark existing
-    // drawables as updated, but not force mesh resolution or primitive rebuilds.
-    RadientMaterialBinding Binding;
-    Binding.PrimitiveIndex = 1;
-    Binding.pMaterial      = pMaterial;
-
-    RadientMaterialBindingsComponent Bindings;
-    Bindings.pBindings    = &Binding;
-    Bindings.BindingCount = 1;
-
-    EXPECT_EQ(pWriter->SetMaterialBindings(Entity, Bindings), RADIENT_STATUS_OK);
-    EXPECT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
-
-    MeshProvider.NumCalls = 0;
-    EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
-    EXPECT_EQ(MeshProvider.NumCalls, 0u);
-    ExpectDrawableChangeCounts(DrawableCache, 0u, 0u, 6u);
-    ExpectDrawListsForEntities(DrawableCache, Model, {Entity});
+    for (const Uint32 MaterialId : {2u, 1u, 0u})
+    {
+        SCOPED_TRACE(MaterialId);
+        if (MaterialId == 0)
+        {
+            ASSERT_EQ(pWriter->RemoveComponent(Preview, RADIENT_COMPONENT_TYPE_MATERIAL_BINDINGS), RADIENT_STATUS_OK);
+        }
+        else
+        {
+            const RadientMaterialBinding Binding{1, Mesh.Materials[MaterialId]};
+            ASSERT_EQ(pWriter->SetMaterialBindings(Preview, {&Binding, 1}), RADIENT_STATUS_OK);
+        }
+        ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+        ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+        ExpectDrawableChangeCounts(DrawableCache, 0u, 0u, 6u);
+        ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Preview, {0, MaterialId, 1, 1, 2, 2});
+        ExpectPrimitiveMaterials(DrawableCache, Model, Mesh, Original, {0, 0, 1, 1, 2, 2});
+        pScene->ClearPendingRenderChanges();
+    }
 }
 
 TEST(RadientTesseraDrawableCacheTest, ComponentRemovalUpdatesRenderableDrawables)
@@ -1841,9 +2304,8 @@ TEST(RadientTesseraDrawableCacheTest, ComponentRemovalUpdatesRenderableDrawables
     GLTF::Model Model;
     InitTestModel(Model);
 
-    RefCntAutoPtr<IRadientMeshAsset>     pMesh     = MakeTestMeshAsset("mesh://drawable-cache-component-removal", 1);
-    RefCntAutoPtr<IRadientMaterialAsset> pMaterial = MakeTestMaterialAsset("material://drawable-cache-component-removal", 1);
-    RefCntAutoPtr<IRadientSceneWriter>   pWriter   = RadientSceneWriterImpl::Create(pScene);
+    RefCntAutoPtr<IRadientMeshAsset>   pMesh   = MakeTestMeshAsset("mesh://drawable-cache-component-removal", 1);
+    RefCntAutoPtr<IRadientSceneWriter> pWriter = RadientSceneWriterImpl::Create(pScene);
     MeshProvider.RegisterMesh(pMesh, Model, RADIENT_STATUS_OK);
 
     const RadientEntityID Entity0 = AddReadyRenderableEntity(MeshProvider, DrawableCache, *pScene, *pWriter, pMesh);
@@ -1851,34 +2313,6 @@ TEST(RadientTesseraDrawableCacheTest, ComponentRemovalUpdatesRenderableDrawables
     ASSERT_NE(Entity0, InvalidRadientEntityID);
     ASSERT_NE(Entity1, InvalidRadientEntityID);
 
-    // Add and then remove material bindings. Bindings are renderable metadata,
-    // so both operations update existing drawables rather than rebuilding them.
-    RadientMaterialBinding Binding;
-    Binding.PrimitiveIndex = 1;
-    Binding.pMaterial      = pMaterial;
-
-    RadientMaterialBindingsComponent Bindings;
-    Bindings.pBindings    = &Binding;
-    Bindings.BindingCount = 1;
-    EXPECT_EQ(pWriter->SetMaterialBindings(Entity0, Bindings), RADIENT_STATUS_OK);
-    EXPECT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
-
-    MeshProvider.NumCalls = 0;
-    EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
-    EXPECT_EQ(MeshProvider.NumCalls, 0u);
-    ExpectDrawableChangeCounts(DrawableCache, 0u, 0u, 6u);
-    ExpectDrawListsForEntities(DrawableCache, Model, {Entity0, Entity1});
-    pScene->ClearPendingRenderChanges();
-
-    EXPECT_EQ(pWriter->RemoveComponent(Entity0, RADIENT_COMPONENT_TYPE_MATERIAL_BINDINGS), RADIENT_STATUS_OK);
-    EXPECT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
-
-    MeshProvider.NumCalls = 0;
-    EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
-    EXPECT_EQ(MeshProvider.NumCalls, 0u);
-    ExpectDrawableChangeCounts(DrawableCache, 0u, 0u, 6u);
-    ExpectDrawListsForEntities(DrawableCache, Model, {Entity0, Entity1});
-    pScene->ClearPendingRenderChanges();
 
     // Removing the mesh renderer makes only Entity0 non-renderable.
     EXPECT_EQ(pWriter->RemoveComponent(Entity0, RADIENT_COMPONENT_TYPE_MESH_RENDERER), RADIENT_STATUS_OK);
@@ -2377,7 +2811,7 @@ TEST(RadientTesseraDrawableCacheTest, GroupsVisibleMorphBindingsByWeightsObject)
     MeshProvider.Meshes[pMesh].Mesh.Geometries[0].pMorphTargetData = pGeometryData.get();
 
     std::array<RefCntAutoPtr<IRadientMorphTargetWeights>, 2> Weights;
-    const std::array<Float32, 2>                             ExpectedWeights{0.5f, -0.75f};
+    std::array<Float32, 2>                                   ExpectedWeights{0.5f, -0.75f};
     for (size_t Index = 0; Index < Weights.size(); ++Index)
     {
         ASSERT_EQ(pMesh->CreateMorphTargetWeights(Weights[Index].GetAddressOfEmpty()), RADIENT_STATUS_OK);
@@ -2418,6 +2852,24 @@ TEST(RadientTesseraDrawableCacheTest, GroupsVisibleMorphBindingsByWeightsObject)
     ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
     ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
     EXPECT_EQ(DrawableCache.PrepareMorphTargetData(2), RADIENT_STATUS_NO_CHANGE);
+    ExpectWeights();
+    pScene->ClearPendingRenderChanges();
+
+    // Entity 0 is hidden. Removing entity 2's morph leaves their shared weights
+    // cached but invisible. Reattaching them should publish the pending edit.
+    ASSERT_EQ(pWriter->RemoveComponent(Entities[2], RADIENT_COMPONENT_TYPE_MORPH), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    pScene->ClearPendingRenderChanges();
+
+    ExpectedWeights[0] = 0.25f;
+    ASSERT_EQ(Weights[0]->SetWeights(0, 1, &ExpectedWeights[0]), RADIENT_STATUS_OK);
+    EXPECT_EQ(DrawableCache.PrepareMorphTargetData(3), RADIENT_STATUS_NO_CHANGE);
+
+    ASSERT_EQ(pWriter->SetMorph(Entities[2], {Weights[0]}), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->CommitChanges(), RADIENT_STATUS_OK);
+    ASSERT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_OK);
+    EXPECT_EQ(DrawableCache.PrepareMorphTargetData(4), RADIENT_STATUS_OK);
     ExpectWeights();
 }
 
@@ -3105,19 +3557,19 @@ TEST(RadientTesseraDrawableCacheTest, SurfaceEditsUpdateSharedDrawablesAcrossSce
     // Preserve identity while changing lists. The third, unrelated drawable
     // stays opaque and must never be included in material-update deltas.
     std::vector<std::pair<RadientDrawableID, Uint32>> Identities;
-    for (const RadientDrawItem& Item : CacheA.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItems())
+    for (const RadientDrawItem& Item : CacheA.GetDrawList(RadientDrawListType::Opaque).GetItems())
         Identities.emplace_back(Item.DrawableID, CacheA.GetDrawableSlot(Item.DrawableID)->Generation);
     ASSERT_EQ(Identities.size(), 3u);
 
     const auto CheckLists = [](const RadientTesseraDrawableCache& Cache) {
-        for (PBR_Renderer::ALPHA_MODE Mode : {PBR_Renderer::ALPHA_MODE_OPAQUE, PBR_Renderer::ALPHA_MODE_MASK, PBR_Renderer::ALPHA_MODE_BLEND})
+        for (RadientDrawListType Type : {RadientDrawListType::Opaque, RadientDrawListType::Masked, RadientDrawListType::Transparent})
         {
-            const RadientDrawList::ItemListType& Items = Cache.GetDrawList(Mode).GetItems();
+            const RadientDrawList::ItemListType& Items = Cache.GetDrawList(Type).GetItems();
             for (size_t Index = 0; Index < Items.size(); ++Index)
             {
                 const RadientDrawableSlot* pSlot = Cache.GetDrawableSlot(Items[Index].DrawableID);
                 ASSERT_NE(pSlot, nullptr);
-                EXPECT_EQ(pSlot->AlphaMode, Mode);
+                EXPECT_EQ(pSlot->DrawListType, Type);
                 EXPECT_EQ(pSlot->DrawListIndex, Index);
             }
         }
@@ -3147,9 +3599,9 @@ TEST(RadientTesseraDrawableCacheTest, SurfaceEditsUpdateSharedDrawablesAcrossSce
         ASSERT_EQ(pSurfaceWriter->SetSurfaceMode(Mode), RADIENT_STATUS_OK);
         ASSERT_EQ(pSurfaceWriter->Commit(), RADIENT_STATUS_OK);
         CheckUpdates();
-        const PBR_Renderer::ALPHA_MODE AlphaMode = static_cast<PBR_Renderer::ALPHA_MODE>(Mode);
-        EXPECT_EQ(CacheA.GetDrawList(AlphaMode).GetItemCount(), Mode == RADIENT_MATERIAL_SURFACE_MODE_OPAQUE ? 3u : 2u);
-        EXPECT_EQ(CacheB.GetDrawList(AlphaMode).GetItemCount(), 1u);
+        const RadientDrawListType Type = GetExpectedDrawListType(static_cast<GLTF::Material::ALPHA_MODE>(Mode));
+        EXPECT_EQ(CacheA.GetDrawList(Type).GetItemCount(), Mode == RADIENT_MATERIAL_SURFACE_MODE_OPAQUE ? 3u : 2u);
+        EXPECT_EQ(CacheB.GetDrawList(Type).GetItemCount(), 1u);
         EXPECT_EQ(RadientMaterialAssetManager::GetLoadStatus(pMaterial), RADIENT_STATUS_OK);
         EXPECT_EQ(MeshProvider.SyncScene(CacheA, *pSceneA), RADIENT_STATUS_NO_CHANGE);
         EXPECT_EQ(MeshProvider.SyncScene(CacheB, *pSceneB), RADIENT_STATUS_NO_CHANGE);
@@ -3157,7 +3609,7 @@ TEST(RadientTesseraDrawableCacheTest, SurfaceEditsUpdateSharedDrawablesAcrossSce
         EXPECT_TRUE(CacheB.GetDrawableChanges().empty());
     }
 
-    // Culling changes invalidate batches even though alpha-list membership is unchanged.
+    // Culling changes invalidate batches even though draw list membership is unchanged.
     ASSERT_EQ(pSurfaceWriter->SetDoubleSided(True), RADIENT_STATUS_OK);
     ASSERT_EQ(pSurfaceWriter->Commit(), RADIENT_STATUS_OK);
     CheckUpdates();
@@ -3206,7 +3658,7 @@ TEST(RadientTesseraDrawableCacheTest, SurfaceEditsUpdateSharedDrawablesAcrossSce
     ASSERT_NE(AddRenderableEntity(*pWriterA, pMesh), InvalidRadientEntityID);
     ASSERT_EQ(MeshProvider.SyncScene(CacheA, *pSceneA), RADIENT_STATUS_OK);
     ExpectDrawableChangeCounts(CacheA, 1u, 0u, 0u);
-    EXPECT_EQ(CacheA.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 1u);
+    EXPECT_EQ(CacheA.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 1u);
     CheckLists(CacheA);
 }
 
@@ -3262,7 +3714,7 @@ TEST(RadientTesseraDrawableCacheTest, RevertedSurfaceEditsDoNotInvalidateDrawabl
         MeshProvider.NumCalls = 0;
         EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_NO_CHANGE);
         EXPECT_TRUE(DrawableCache.GetDrawableChanges().empty());
-        EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 3u);
+        EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 3u);
 
         // A later effective change to B must not expose A's reverted commits as
         // delayed drawable updates when the shared material revision advances.
@@ -3277,9 +3729,9 @@ TEST(RadientTesseraDrawableCacheTest, RevertedSurfaceEditsDoNotInvalidateDrawabl
             EXPECT_EQ(Change.Type, RadientDrawableChangeType::Updated);
             EXPECT_EQ(pSlot->Entity, EntityB);
         }
-        EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_OPAQUE).GetItemCount(), 2u);
-        EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_MASK).GetItemCount(), 1u);
-        EXPECT_EQ(DrawableCache.GetDrawList(PBR_Renderer::ALPHA_MODE_BLEND).GetItemCount(), 0u);
+        EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Opaque).GetItemCount(), 2u);
+        EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Masked).GetItemCount(), 1u);
+        EXPECT_EQ(DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount(), 0u);
         EXPECT_EQ(MeshProvider.NumCalls, 0u);
         EXPECT_EQ(pScene->GetSceneRevisions(), SceneRevisions);
         EXPECT_EQ(MeshProvider.SyncScene(DrawableCache, *pScene), RADIENT_STATUS_NO_CHANGE);

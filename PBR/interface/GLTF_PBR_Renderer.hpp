@@ -97,39 +97,6 @@ public:
         /// Flag indicating which alpha modes to render
         ALPHA_MODE_FLAGS AlphaModes = ALPHA_MODE_FLAG_ALL;
 
-        enum SURFACE_FLAGS : Uint32
-        {
-            /// Render nothing
-            SURFACE_FLAG_NONE = 0,
-
-            /// Render non-transmission opaque materials
-            SURFACE_FLAG_OPAQUE = 1u << 0u,
-
-            /// Render non-transmission alpha-masked materials
-            SURFACE_FLAG_MASK = 1u << 1u,
-
-            /// Render transmission composite materials
-            SURFACE_FLAG_TRANSMISSION = 1u << 2u,
-
-            /// Render non-transmission alpha-blended materials
-            SURFACE_FLAG_BLEND = 1u << 3u,
-
-            /// Render all surface buckets
-            SURFACE_FLAG_ALL = SURFACE_FLAG_OPAQUE | SURFACE_FLAG_MASK | SURFACE_FLAG_TRANSMISSION | SURFACE_FLAG_BLEND
-        };
-        /// Flag indicating which derived surface buckets to render.
-        SURFACE_FLAGS SurfaceFlags = SURFACE_FLAG_ALL;
-
-        /// Copied linear HDR scene color texture used by transmission composite.
-        /// Render opaque surfaces and the background before copying this texture.
-        /// If null, scene-color transmission compositing is disabled.
-        /// Requires EnableTransmission and both PSO_FLAG_ENABLE_TRANSMISSION
-        /// and PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE in Flags.
-        ITextureView* pTransmissionSceneColorSRV = nullptr;
-
-        /// Optional camera position used to sort transmissive surfaces back-to-front.
-        const float3* pCameraPosition = nullptr;
-
         DebugViewType DebugView = DebugViewType::None;
 
         PSO_FLAGS Flags = PSO_FLAG_DEFAULT;
@@ -289,8 +256,6 @@ public:
         PSO_FLAGS                                       PSOFlags = PSO_FLAG_NONE;
         const std::array<int, TEXTURE_ATTRIB_ID_COUNT>& TextureAttribIndices;
         const GLTF::Material&                           Material;
-        /// Number of mip levels exposed by the copied scene color view.
-        Uint32 TransmissionSceneColorMipCount = 1;
     };
     static void* WritePBRMaterialShaderAttribs(void*                               pDstShaderAttribs,
                                                const PBRMaterialShaderAttribsData& AttribsData);
@@ -318,36 +283,23 @@ private:
 private:
     RenderInfo m_RenderParams;
 
-    enum RENDER_LIST_ID : size_t
-    {
-        RENDER_LIST_OPAQUE = 0,
-        RENDER_LIST_MASK,
-        RENDER_LIST_TRANSMISSION,
-        RENDER_LIST_BLEND,
-        RENDER_LIST_COUNT
-    };
-
     struct PrimitiveRenderInfo
     {
-        const GLTF::Primitive* Primitive      = nullptr;
-        const GLTF::Node*      Node           = nullptr;
-        float                  SortDistanceSq = 0;
+        const GLTF::Primitive& Primitive;
+        const GLTF::Node&      Node;
 
         PrimitiveRenderInfo(const GLTF::Primitive& _Primitive,
-                            const GLTF::Node&      _Node,
-                            float                  _SortDistanceSq = 0) noexcept :
-            Primitive{&_Primitive},
-            Node{&_Node},
-            SortDistanceSq{_SortDistanceSq}
+                            const GLTF::Node&      _Node) noexcept :
+            Primitive{_Primitive},
+            Node{_Node}
         {}
     };
-    std::array<std::vector<PrimitiveRenderInfo>, RENDER_LIST_COUNT> m_RenderLists;
+    std::array<std::vector<PrimitiveRenderInfo>, GLTF::Material::ALPHA_MODE_NUM_MODES> m_RenderLists;
 
     PsoCacheAccessor m_PbrPSOCache;
     PsoCacheAccessor m_WireframePSOCache;
 };
 
 DEFINE_FLAG_ENUM_OPERATORS(GLTF_PBR_Renderer::RenderInfo::ALPHA_MODE_FLAGS)
-DEFINE_FLAG_ENUM_OPERATORS(GLTF_PBR_Renderer::RenderInfo::SURFACE_FLAGS)
 
 } // namespace Diligent

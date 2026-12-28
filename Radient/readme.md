@@ -67,3 +67,85 @@ instantiation with an animation registry creates material bindings automatically
 Materials remain shared between scene instances: evaluating a material binding
 affects every instance that uses that asset. Independent playback requires
 distinct material assets.
+
+## Asset resolvers
+
+Asset resolvers locate assets and provide their bytes. Leaving
+`RadientEngineCreateInfo::Assets.pAssetResolver` null uses the default routing
+resolver. HTTP/HTTPS URLs and relative references with HTTP/HTTPS bases select
+network loading. Local paths and `file:` URIs select filesystem loading. Absolute
+paths, including Windows drive and UNC paths, select the filesystem even with a
+network base; use an absolute HTTP/HTTPS URL for a server-root network reference.
+Unsupported schemes return `UNSUPPORTED`. Routing does not decode percent escapes.
+On Android, the default resolver supports local files; network requests return
+`UNSUPPORTED` until an explicit network resolver with a JVM is supplied.
+
+To configure resolution explicitly, create a resolver with
+`CreateRadientFilesystemAssetResolver` or `CreateRadientNetworkAssetResolver`,
+then assign it to `RadientEngineCreateInfo::Assets.pAssetResolver` before calling
+`CreateRadientEngine`. When creating an asset manager directly, use
+`RadientAssetManagerCreateInfo::pAssetResolver`. The engine retains the supplied
+resolver, which receives requests for all assets and their dependencies. JavaScript
+and Java expose both factories and accept the resolver through the same engine settings.
+
+The filesystem factory accepts an optional `BaseDirectory` for relative requests
+without `BaseURI`. A supplied directory is captured as an absolute path at
+creation time; it does not restrict access to that directory. With no directory,
+relative requests use the working directory. On the Web, filesystem paths refer
+to the virtual filesystem.
+
+The network resolver accepts HTTP/HTTPS URLs and relative URL references with an
+HTTP/HTTPS `BaseURI`. The network factory accepts `ConnectTimeoutMs`,
+`RequestTimeoutMs`, and `MaxRedirects`. Connection and network-transfer timeouts
+default to 10 and 60 seconds. Stopping an asset manager does not interrupt an
+active transfer. With the curl backend, cleanup may wait for an outstanding OS
+DNS lookup even after a timeout. Consequently, `CheckAsset`, `OpenAsset`, and
+shutdown waits can exceed both configured timeouts; they are not strict
+return-time guarantees. HTTPS verifies server certificates and hostnames.
+
+On Apple platforms, `ConnectTimeoutMs` instead limits inactivity, including waits
+for response data; receiving data restarts this timeout. `RequestTimeoutMs` still
+bounds the entire request. Apple's networking policies and compressed-response
+validation apply.
+
+On Android, supply `RadientNetworkAssetResolverCreateInfo::pJavaVM` before creating
+the resolver (for NativeActivity, use `activity->vm`). The resolver borrows this
+pointer; the JVM must outlive it and all active calls. Java bindings supply the VM
+automatically. Pass the resulting resolver through the engine's existing
+`Assets.pAssetResolver` field. Network calls must run off the Android UI thread.
+Android's network security configuration applies, and the app needs the
+`android.permission.INTERNET` manifest permission. `ConnectTimeoutMs` limits TCP
+establishment only. TLS negotiation uses the read timeout derived from the remaining
+`RequestTimeoutMs` budget. The request deadline is checked between blocking HTTP
+operations; DNS lookup and cleanup can exceed that deadline.
+
+For custom storage, implement `IRadientAssetResolver`; its methods must support
+concurrent calls. `ResolveAssetLocation` produces an identity without loading
+contents, `CheckAsset` checks availability, and `OpenAsset` returns asset data.
+The built-in network resolver checks availability with HTTP HEAD, so servers
+must support HEAD to use `CheckAsset`.
+
+When resolving dependencies, supply the dependency reference in `URI` and the
+referring asset's `IRadientAssetData::GetResolvedURI()` in `BaseURI`. The base is
+the referring asset's full identity, not just its directory. This also resolves
+dependencies relative to the final location after a redirect. Built-in importers
+pass this context automatically; custom resolvers define how to interpret it.
+
+On the Web, the resolver uses browser `fetch`. Location resolution and factory
+creation can run on any thread; `CheckAsset` and `OpenAsset` require a worker
+and return `INVALID_OPERATION` on the runtime thread. Requests are dispatched
+to the runtime event loop while workers wait; JSPI and Asyncify are not required.
+Keep the event loop and worker pool alive until requests complete.
+
+Browser CORS, mixed-content, and other security restrictions apply. Fetch uses
+`credentials: omit`; authenticated request configuration is not exposed yet.
+`ConnectTimeoutMs` bounds the wait for response headers, and `RequestTimeoutMs`
+covers the complete transfer. A timeout aborts fetch. Zero `MaxRedirects` disables
+redirects; positive values use the browser redirect limit. The browser handles
+HTTP decompression and validation.
+
+See [RadientAssetResolver.h](interface/RadientAssetResolver.h) for the complete
+resolver contract and failure statuses.
+
+For source-build prerequisites and offline configuration, see
+[Building Radient](docs/Building.md).

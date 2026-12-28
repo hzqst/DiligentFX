@@ -40,7 +40,7 @@ namespace Diligent
 namespace
 {
 
-constexpr Uint32 MeshViewSourceCacheKeyVersion = 3;
+constexpr Uint32 MeshViewSourceCacheKeyVersion = 4;
 
 void UpdateString(XXH128State& Hasher, const Char* Str)
 {
@@ -64,6 +64,7 @@ void HashMaterial(XXH128State& Hasher, IRadientMaterialAsset* pMaterial)
     {
         UpdateString(Hasher, MaterialRef.URI);
         Hasher.Update(MaterialRef.Version);
+        UpdateString(Hasher, MaterialRef.BaseURI);
     }
     else
     {
@@ -72,11 +73,9 @@ void HashMaterial(XXH128State& Hasher, IRadientMaterialAsset* pMaterial)
 }
 
 bool ValidateMeshViewCreateInfo(const RadientMeshViewCreateInfo& CI,
-                                const Uint32*                    pGeometryElementCounts,
-                                Uint32                           GeometryCount)
+                                absl::Span<const Uint32>         GeometryElementCounts)
 {
-    if (GeometryCount == 0 ||
-        pGeometryElementCounts == nullptr ||
+    if (GeometryElementCounts.empty() ||
         CI.PrimitiveCount == 0 ||
         CI.pPrimitives == nullptr)
     {
@@ -86,10 +85,10 @@ bool ValidateMeshViewCreateInfo(const RadientMeshViewCreateInfo& CI,
     for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < CI.PrimitiveCount; ++PrimitiveIndex)
     {
         const Uint32 GeometryIndex = CI.pGeometryIndices != nullptr ? CI.pGeometryIndices[PrimitiveIndex] : 0;
-        if (GeometryIndex >= GeometryCount)
+        if (GeometryIndex >= GeometryElementCounts.size())
             return false;
 
-        const Uint32                          ElementCount = pGeometryElementCounts[GeometryIndex];
+        const Uint32                          ElementCount = GeometryElementCounts[GeometryIndex];
         const RadientMeshPrimitiveCreateInfo& PrimitiveCI  = CI.pPrimitives[PrimitiveIndex];
         if (ElementCount == 0 ||
             PrimitiveCI.ElementCount == 0 ||
@@ -148,58 +147,26 @@ RadientMeshViewGeometryRemap BuildMeshViewGeometryRemap(const Uint32* pGeometryI
 
 RadientMeshViewSource::RadientMeshViewSource(const RadientMeshViewCreateInfo& CI,
                                              Uint32                           ElementCount) :
-    RadientMeshViewSource{CI, &ElementCount, 1}
+    RadientMeshViewSource{CI, {&ElementCount, 1}}
 {
 }
 
 RadientMeshViewSource::RadientMeshViewSource(const RadientMeshViewCreateInfo& CI,
-                                             const Uint32*                    pGeometryElementCounts,
-                                             Uint32                           GeometryCount)
+                                             absl::Span<const Uint32>         GeometryElementCounts) :
+    // An empty descriptor produces an INVALID_ARGUMENT snapshot without retaining any input.
+    m_Snapshot{ValidateMeshViewCreateInfo(CI, GeometryElementCounts) ? CI : RadientMeshViewCreateInfo{}},
+    m_Status{m_Snapshot.GetStatus()}
 {
-    if (!ValidateMeshViewCreateInfo(CI, pGeometryElementCounts, GeometryCount))
+}
+
+RadientMeshViewSource::RadientMeshViewSource(MeshViewCreateInfoSnapshot&& Snapshot,
+                                             absl::Span<const Uint32>     GeometryElementCounts) :
+    m_Snapshot{std::move(Snapshot)},
+    m_Status{m_Snapshot.GetStatus()}
+{
+    if (m_Status == RADIENT_STATUS_OK && !ValidateMeshViewCreateInfo(m_Snapshot.GetCreateInfo(), GeometryElementCounts))
     {
         m_Status = RADIENT_STATUS_INVALID_ARGUMENT;
-        return;
-    }
-
-    m_Primitives.assign(CI.pPrimitives, CI.pPrimitives + CI.PrimitiveCount);
-    m_GeometryIndices.resize(CI.PrimitiveCount);
-    m_PrimitiveNames.resize(CI.PrimitiveCount);
-    for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < CI.PrimitiveCount; ++PrimitiveIndex)
-    {
-        m_GeometryIndices[PrimitiveIndex] = CI.pGeometryIndices != nullptr ? CI.pGeometryIndices[PrimitiveIndex] : 0;
-
-        const Char* const Name = CI.pPrimitives[PrimitiveIndex].Name;
-        if (Name != nullptr)
-            m_PrimitiveNames[PrimitiveIndex] = Name;
-    }
-    BindPrimitiveNames();
-
-    m_Materials.reserve(CI.PrimitiveCount);
-    for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < CI.PrimitiveCount; ++PrimitiveIndex)
-        m_Materials.emplace_back(CI.pPrimitives[PrimitiveIndex].pMaterial);
-}
-
-RadientMeshViewSource::RadientMeshViewSource(RadientMeshViewSource&& Rhs) noexcept :
-    m_Status{Rhs.m_Status},
-    m_Primitives{std::move(Rhs.m_Primitives)},
-    m_GeometryIndices{std::move(Rhs.m_GeometryIndices)},
-    m_PrimitiveNames{std::move(Rhs.m_PrimitiveNames)},
-    m_Materials{std::move(Rhs.m_Materials)}
-{
-    BindPrimitiveNames();
-}
-
-void RadientMeshViewSource::BindPrimitiveNames() noexcept
-{
-    VERIFY_EXPR(m_Primitives.size() == m_PrimitiveNames.size());
-    if (m_Primitives.size() != m_PrimitiveNames.size())
-        return;
-
-    for (size_t PrimitiveIndex = 0; PrimitiveIndex < m_Primitives.size(); ++PrimitiveIndex)
-    {
-        m_Primitives[PrimitiveIndex].Name =
-            m_Primitives[PrimitiveIndex].Name != nullptr ? m_PrimitiveNames[PrimitiveIndex].c_str() : nullptr;
     }
 }
 
@@ -213,16 +180,13 @@ std::string RadientMeshViewSource::MakeCacheKey(const char* GeometryCacheKey) co
 
 std::string RadientMeshViewSource::MakeCacheKey(const std::vector<std::string>& GeometryCacheKeys) const
 {
-    if (RADIENT_FAILED(m_Status) ||
-        GeometryCacheKeys.empty() ||
-        m_GeometryIndices.size() != m_Primitives.size())
-    {
+    if (RADIENT_FAILED(m_Status) || GeometryCacheKeys.empty())
         return {};
-    }
 
+    const RadientMeshViewCreateInfo    CI = m_Snapshot.GetCreateInfo();
     const RadientMeshViewGeometryRemap Remap =
-        BuildMeshViewGeometryRemap(m_GeometryIndices.data(),
-                                   static_cast<Uint32>(m_GeometryIndices.size()),
+        BuildMeshViewGeometryRemap(CI.pGeometryIndices,
+                                   CI.PrimitiveCount,
                                    static_cast<Uint32>(GeometryCacheKeys.size()));
     if (RADIENT_FAILED(Remap.Status))
         return {};
@@ -242,14 +206,14 @@ std::string RadientMeshViewSource::MakeCacheKey(const std::vector<std::string>& 
         UpdateString(Hasher, GeometryCacheKeys[GeometryIndex].c_str());
     }
 
-    Hasher.Update(static_cast<Uint64>(m_Primitives.size()));
-    for (size_t PrimitiveIndex = 0; PrimitiveIndex < m_Primitives.size(); ++PrimitiveIndex)
+    Hasher.Update(static_cast<Uint64>(CI.PrimitiveCount));
+    for (size_t PrimitiveIndex = 0; PrimitiveIndex < CI.PrimitiveCount; ++PrimitiveIndex)
     {
-        const RadientMeshPrimitiveCreateInfo& Primitive = m_Primitives[PrimitiveIndex];
+        const RadientMeshPrimitiveCreateInfo& Primitive = CI.pPrimitives[PrimitiveIndex];
         Hasher.Update(Remap.PrimitiveGeometryIndices[PrimitiveIndex]);
         Hasher.Update(Primitive.FirstElement,
                       Primitive.ElementCount);
-        HashMaterial(Hasher, m_Materials[PrimitiveIndex]);
+        HashMaterial(Hasher, Primitive.pMaterial);
     }
 
     return std::string{"mesh-view:"} + Hasher.Digest().ToString();

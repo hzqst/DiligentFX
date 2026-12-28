@@ -26,7 +26,9 @@
 
 #pragma once
 
-#include "RadientRenderer.h"
+#include "RadientRenderTarget.h"
+#include "RadientTypes.h"
+#include "PBR_Renderer.hpp"
 #include "RefCntAutoPtr.hpp"
 
 #include <array>
@@ -34,8 +36,10 @@
 namespace Diligent
 {
 
-/// Owns the fixed Tessera G-buffer and shader-readable depth history, and
-/// references the external output target supplied by the view.
+class RadientPBRRenderer;
+
+/// Owns the view's G-buffer, shader-readable depth history, and optional OIT resources.
+/// References the external output target supplied by the view.
 class RadientFrameRenderTargets
 {
 public:
@@ -44,19 +48,27 @@ public:
         GBUFFER_TARGET_SCENE_COLOR,
         GBUFFER_TARGET_MOTION_VECTOR,
         GBUFFER_TARGET_NORMAL,
-        GBUFFER_TARGET_BASE_COLOR,
-        GBUFFER_TARGET_MATERIAL,
-        GBUFFER_TARGET_IBL,
+        GBUFFER_TARGET_SSR_RESPONSE,
+        GBUFFER_TARGET_REMAINING_LIGHTING,
         GBUFFER_TARGET_COUNT
     };
 
     static constexpr TEXTURE_FORMAT DepthFormat = TEX_FORMAT_D32_FLOAT;
 
-    static TEXTURE_FORMAT GetGBufferFormat(GBufferTarget Target) noexcept;
+    static TEXTURE_FORMAT GetGBufferFormat(IRenderDevice* pDevice, GBufferTarget Target) noexcept;
     static const Char*    GetGBufferName(GBufferTarget Target) noexcept;
 
     RADIENT_STATUS Prepare(IRenderDevice* pDevice, IRadientRenderTarget& Target);
-    void           ClearGBuffer(IDeviceContext* pContext, const RadientFloat4& ClearColor) const;
+
+    /// Allocates OIT resources on demand after Prepare(), using the view's PBR renderer.
+    RADIENT_STATUS                    PrepareOIT(const RadientPBRRenderer& Renderer);
+    const PBR_Renderer::OITResources& GetOITResources() const { return m_OIT; }
+    IShaderResourceBinding*           GetRWOITLayersSRB() const { return m_RWOITLayersSRBs[m_CurrentDepth]; }
+    IShaderResourceBinding*           GetOITAttenuationSRB() const { return m_pOITAttenuationSRB; }
+
+    RADIENT_STATUS BindAndClearGBuffer(IDeviceContext* pContext, const RadientFloat4& ClearColor) const;
+    RADIENT_STATUS BindAndClearOITLayers(IDeviceContext* pContext, const PBR_Renderer& Renderer) const;
+    RADIENT_STATUS BindTransparent(IDeviceContext* pContext, ITextureView* pColorRTV, bool WriteMotionVectors) const;
     void           CommitFrame() noexcept;
 
     const RadientExtent2D& GetSize() const;
@@ -69,6 +81,7 @@ public:
     ITextureView* GetSceneColorSRV() const;
     ITextureView* GetOutputColorRTV() const;
     ITextureView* GetDepthDSV() const;
+    ITextureView* GetOITDepthDSV() const { return m_SampleOITDepth ? nullptr : GetDepthDSV(); }
     ITextureView* GetDepthSRV() const;
     ITextureView* GetPreviousDepthSRV() const;
 
@@ -79,10 +92,16 @@ private:
     std::array<RefCntAutoPtr<ITexture>, GBUFFER_TARGET_COUNT> m_GBuffer;
     std::array<RefCntAutoPtr<ITexture>, 2>                    m_Depth;
 
+    PBR_Renderer::OITResources                           m_OIT;
+    RefCntAutoPtr<IShaderResourceBinding>                m_pClearOITLayersSRB;
+    RefCntAutoPtr<IShaderResourceBinding>                m_pOITAttenuationSRB;
+    std::array<RefCntAutoPtr<IShaderResourceBinding>, 2> m_RWOITLayersSRBs;
+
     ITextureView* m_pOutputColorRTV   = nullptr;
     Uint32        m_CurrentDepth      = 0;
     bool          m_DepthHistoryValid = false;
     bool          m_UseReverseDepth   = false;
+    bool          m_SampleOITDepth    = false;
 };
 
 } // namespace Diligent

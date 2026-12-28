@@ -25,6 +25,7 @@
  */
 
 #include "Render/RadientFrameRenderTargets.hpp"
+#include "Render/RadientPBRRenderer.hpp"
 
 #include "Errors.hpp"
 
@@ -34,16 +35,29 @@
 namespace Diligent
 {
 
-TEXTURE_FORMAT RadientFrameRenderTargets::GetGBufferFormat(GBufferTarget Target) noexcept
+static constexpr BIND_FLAGS GBufferBindFlags = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE;
+
+TEXTURE_FORMAT RadientFrameRenderTargets::GetGBufferFormat(IRenderDevice* pDevice, GBufferTarget Target) noexcept
 {
+    const auto SelectFormat = [pDevice](TEXTURE_FORMAT Preferred, TEXTURE_FORMAT Fallback) {
+        if (pDevice == nullptr)
+            return Fallback;
+
+        const BIND_FLAGS BindFlags = pDevice->GetTextureFormatInfoExt(Preferred).BindFlags;
+        return (BindFlags & GBufferBindFlags) == GBufferBindFlags ? Preferred : Fallback;
+    };
+
     switch (Target)
     {
         case GBUFFER_TARGET_SCENE_COLOR: return TEX_FORMAT_RGBA16_FLOAT;
         case GBUFFER_TARGET_MOTION_VECTOR: return TEX_FORMAT_RG16_FLOAT;
-        case GBUFFER_TARGET_NORMAL: return TEX_FORMAT_RGBA16_FLOAT;
-        case GBUFFER_TARGET_BASE_COLOR: return TEX_FORMAT_RGBA8_UNORM;
-        case GBUFFER_TARGET_MATERIAL: return TEX_FORMAT_RG8_UNORM;
-        case GBUFFER_TARGET_IBL: return TEX_FORMAT_RGBA16_FLOAT;
+        case GBUFFER_TARGET_NORMAL:
+            // SNORM16 gives octahedral normals uniform precision across the full [-1, 1] range.
+            return SelectFormat(TEX_FORMAT_RG16_SNORM, TEX_FORMAT_RG16_FLOAT);
+        case GBUFFER_TARGET_SSR_RESPONSE: return TEX_FORMAT_RGBA8_UNORM;
+        case GBUFFER_TARGET_REMAINING_LIGHTING:
+            // R11G11B10 render target support is optional on WebGPU.
+            return SelectFormat(TEX_FORMAT_R11G11B10_FLOAT, TEX_FORMAT_RGBA16_FLOAT);
 
         default:
             UNEXPECTED("Unexpected Radient G-buffer target");
@@ -58,9 +72,8 @@ const Char* RadientFrameRenderTargets::GetGBufferName(GBufferTarget Target) noex
         case GBUFFER_TARGET_SCENE_COLOR: return "Radient HDR scene color";
         case GBUFFER_TARGET_MOTION_VECTOR: return "Radient motion vectors";
         case GBUFFER_TARGET_NORMAL: return "Radient normal";
-        case GBUFFER_TARGET_BASE_COLOR: return "Radient base color";
-        case GBUFFER_TARGET_MATERIAL: return "Radient material data";
-        case GBUFFER_TARGET_IBL: return "Radient specular IBL";
+        case GBUFFER_TARGET_SSR_RESPONSE: return "Radient SSR response and roughness";
+        case GBUFFER_TARGET_REMAINING_LIGHTING: return "Radient remaining lighting";
 
         default:
             UNEXPECTED("Unexpected Radient G-buffer target");
@@ -70,8 +83,9 @@ const Char* RadientFrameRenderTargets::GetGBufferName(GBufferTarget Target) noex
 
 RADIENT_STATUS RadientFrameRenderTargets::Prepare(IRenderDevice* pDevice, IRadientRenderTarget& Target)
 {
-    const RadientRenderTargetDesc& Desc = Target.GetDesc();
-    if (Desc.Size.Width == 0 || Desc.Size.Height == 0)
+    RadientExtent2D Size;
+    Target.GetSize(Size);
+    if (Size.Width == 0 || Size.Height == 0)
         return RADIENT_STATUS_INVALID_ARGUMENT;
 
     m_pOutputColorRTV = Target.GetColorRTV();
@@ -83,27 +97,39 @@ RADIENT_STATUS RadientFrameRenderTargets::Prepare(IRenderDevice* pDevice, IRadie
     if (pDevice != nullptr && m_pOutputColorRTV == nullptr)
         return RADIENT_STATUS_INVALID_ARGUMENT;
 
-    bool RecreateTargets = false;
+    bool TexturesNeedRecreation = false;
     for (Uint32 TargetIndex = 0; TargetIndex < GBUFFER_TARGET_COUNT; ++TargetIndex)
     {
         const GBufferTarget GBufferTargetId = static_cast<GBufferTarget>(TargetIndex);
         ITexture* const     pTexture        = m_GBuffer[TargetIndex];
-        RecreateTargets |=
+        TexturesNeedRecreation |=
             pTexture == nullptr ||
-            pTexture->GetDesc().Width != Desc.Size.Width ||
-            pTexture->GetDesc().Height != Desc.Size.Height ||
-            pTexture->GetDesc().Format != GetGBufferFormat(GBufferTargetId);
+            pTexture->GetDesc().Width != Size.Width ||
+            pTexture->GetDesc().Height != Size.Height ||
+            pTexture->GetDesc().Format != GetGBufferFormat(pDevice, GBufferTargetId);
     }
     for (ITexture* pTexture : m_Depth)
     {
-        RecreateTargets |=
+        TexturesNeedRecreation |=
             pTexture == nullptr ||
-            pTexture->GetDesc().Width != Desc.Size.Width ||
-            pTexture->GetDesc().Height != Desc.Size.Height ||
+            pTexture->GetDesc().Width != Size.Width ||
+            pTexture->GetDesc().Height != Size.Height ||
             pTexture->GetDesc().Format != DepthFormat;
     }
 
-    if (pDevice != nullptr && RecreateTargets)
+    const bool RecreateGPUTextures      = pDevice != nullptr && TexturesNeedRecreation;
+    const bool SizeChangedWithoutDevice = pDevice == nullptr && m_Size != Size;
+    const bool UpdateTargets            = RecreateGPUTextures || SizeChangedWithoutDevice;
+    if (UpdateTargets)
+    {
+        // Free optional OIT storage before allocating replacement G-buffer and depth textures.
+        m_pClearOITLayersSRB.Release();
+        m_pOITAttenuationSRB.Release();
+        m_RWOITLayersSRBs = {};
+        m_OIT             = {};
+    }
+
+    if (RecreateGPUTextures)
     {
         std::array<RefCntAutoPtr<ITexture>, GBUFFER_TARGET_COUNT> NewGBuffer;
         for (Uint32 TargetIndex = 0; TargetIndex < GBUFFER_TARGET_COUNT; ++TargetIndex)
@@ -113,10 +139,10 @@ RADIENT_STATUS RadientFrameRenderTargets::Prepare(IRenderDevice* pDevice, IRadie
             TextureDesc Texture;
             Texture.Name      = GetGBufferName(GBufferTargetId);
             Texture.Type      = RESOURCE_DIM_TEX_2D;
-            Texture.Width     = Desc.Size.Width;
-            Texture.Height    = Desc.Size.Height;
-            Texture.Format    = GetGBufferFormat(GBufferTargetId);
-            Texture.BindFlags = BIND_RENDER_TARGET | BIND_SHADER_RESOURCE;
+            Texture.Width     = Size.Width;
+            Texture.Height    = Size.Height;
+            Texture.Format    = GetGBufferFormat(pDevice, GBufferTargetId);
+            Texture.BindFlags = GBufferBindFlags;
 
             pDevice->CreateTexture(Texture, nullptr, NewGBuffer[TargetIndex].GetAddressOfEmpty());
             ITexture* const pTexture = NewGBuffer[TargetIndex];
@@ -134,8 +160,8 @@ RADIENT_STATUS RadientFrameRenderTargets::Prepare(IRenderDevice* pDevice, IRadie
             TextureDesc Texture;
             Texture.Name      = DepthIndex == 0 ? "Radient depth 0" : "Radient depth 1";
             Texture.Type      = RESOURCE_DIM_TEX_2D;
-            Texture.Width     = Desc.Size.Width;
-            Texture.Height    = Desc.Size.Height;
+            Texture.Width     = Size.Width;
+            Texture.Height    = Size.Height;
             Texture.Format    = DepthFormat;
             Texture.BindFlags = BIND_DEPTH_STENCIL | BIND_SHADER_RESOURCE;
 
@@ -153,42 +179,109 @@ RADIENT_STATUS RadientFrameRenderTargets::Prepare(IRenderDevice* pDevice, IRadie
         m_Depth             = std::move(NewDepth);
         m_CurrentDepth      = 0;
         m_DepthHistoryValid = false;
-        ++m_Version;
     }
-    else if (pDevice == nullptr && m_Size != Desc.Size)
+
+    if (UpdateTargets)
     {
         ++m_Version;
     }
 
-    m_Size = Desc.Size;
+    m_Size = Size;
 
     return RADIENT_STATUS_OK;
 }
 
-void RadientFrameRenderTargets::ClearGBuffer(IDeviceContext* pContext, const RadientFloat4& ClearColor) const
+RADIENT_STATUS RadientFrameRenderTargets::PrepareOIT(const RadientPBRRenderer& Renderer)
+{
+    if (Renderer.GetSettings().OITLayerCount == 0)
+        return RADIENT_STATUS_UNSUPPORTED;
+
+    if (m_OIT)
+        return RADIENT_STATUS_OK;
+
+    IBuffer* const pFrameAttribs = Renderer.GetFrameAttribsCB();
+    if (pFrameAttribs == nullptr || m_Depth[0] == nullptr ||
+        m_Depth[0]->GetDesc().Width != m_Size.Width ||
+        m_Depth[0]->GetDesc().Height != m_Size.Height)
+    {
+        return RADIENT_STATUS_INVALID_OPERATION;
+    }
+
+    PBR_Renderer::OITResources OIT = Renderer.CreateOITResources(m_Size.Width, m_Size.Height);
+    if (!OIT ||
+        OIT.Layers->GetDefaultView(BUFFER_VIEW_UNORDERED_ACCESS) == nullptr ||
+        OIT.Layers->GetDefaultView(BUFFER_VIEW_SHADER_RESOURCE) == nullptr ||
+        OIT.Tail->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET) == nullptr ||
+        OIT.Tail->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE) == nullptr)
+    {
+        return RADIENT_STATUS_FAILED;
+    }
+
+    RefCntAutoPtr<IShaderResourceBinding> pClearLayersSRB;
+    Renderer.CreateClearOITLayersSRB(pFrameAttribs, OIT.Layers, &pClearLayersSRB);
+    if (pClearLayersSRB == nullptr)
+        return RADIENT_STATUS_FAILED;
+
+    RefCntAutoPtr<IShaderResourceBinding> pAttenuationSRB;
+    Renderer.CreateApplyOITAttenuationSRB(pFrameAttribs, OIT.Layers, OIT.Tail, &pAttenuationSRB);
+    if (pAttenuationSRB == nullptr)
+        return RADIENT_STATUS_FAILED;
+
+    std::array<RefCntAutoPtr<IShaderResourceBinding>, 2> Bindings;
+
+    const bool SampleOITDepth = Renderer.GetDevice()->GetDeviceInfo().IsWebGPUDevice();
+    if (SampleOITDepth)
+    {
+        // WebGPU samples opaque depth in the shader, so each depth texture needs its own SRB.
+        for (Uint32 Index = 0; Index < Bindings.size(); ++Index)
+        {
+            ITextureView* const pDepthSRV = m_Depth[Index]->GetDefaultView(TEXTURE_VIEW_SHADER_RESOURCE);
+            Renderer.CreateRWOITLayersSRB(OIT.Layers, pDepthSRV, Bindings[Index].GetAddressOfEmpty());
+            if (Bindings[Index] == nullptr)
+                return RADIENT_STATUS_FAILED;
+        }
+    }
+    else
+    {
+        // Hardware depth testing lets both slots share an SRB.
+        Renderer.CreateRWOITLayersSRB(OIT.Layers, nullptr, Bindings[0].GetAddressOfEmpty());
+        if (Bindings[0] == nullptr)
+            return RADIENT_STATUS_FAILED;
+
+        Bindings[1] = Bindings[0];
+    }
+
+    m_OIT                = std::move(OIT);
+    m_pClearOITLayersSRB = std::move(pClearLayersSRB);
+    m_pOITAttenuationSRB = std::move(pAttenuationSRB);
+    m_RWOITLayersSRBs    = std::move(Bindings);
+    m_SampleOITDepth     = SampleOITDepth;
+    return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientFrameRenderTargets::BindAndClearGBuffer(IDeviceContext* pContext, const RadientFloat4& ClearColor) const
 {
     if (pContext == nullptr)
-        return;
+        return RADIENT_STATUS_INVALID_ARGUMENT;
 
     std::array<ITextureView*, GBUFFER_TARGET_COUNT> GBufferRTVs{};
     for (Uint32 TargetIndex = 0; TargetIndex < GBUFFER_TARGET_COUNT; ++TargetIndex)
     {
         GBufferRTVs[TargetIndex] = GetGBufferRTV(static_cast<GBufferTarget>(TargetIndex));
         if (GBufferRTVs[TargetIndex] == nullptr)
-            return;
+            return RADIENT_STATUS_OUT_OF_DATE;
     }
 
     ITextureView* const pDepthDSV = GetDepthDSV();
     if (pDepthDSV == nullptr)
-        return;
+        return RADIENT_STATUS_OUT_OF_DATE;
 
     pContext->SetRenderTargets(GBUFFER_TARGET_COUNT,
                                GBufferRTVs.data(),
                                pDepthDSV,
                                RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
 
-    // Scene-color alpha accumulates opacity and is used to attenuate
-    // screen-space effects over the background.
+    // Scene-color alpha accumulates opacity over the background.
     const float     SceneColorClear[] = {ClearColor.x, ClearColor.y, ClearColor.z, ClearColor.w};
     constexpr float GBufferClear[]    = {0.f, 0.f, 0.f, 0.f};
     for (Uint32 TargetIndex = 0; TargetIndex < GBUFFER_TARGET_COUNT; ++TargetIndex)
@@ -203,6 +296,44 @@ void RadientFrameRenderTargets::ClearGBuffer(IDeviceContext* pContext, const Rad
                                 m_UseReverseDepth ? 0.f : 1.f,
                                 0,
                                 RESOURCE_STATE_TRANSITION_MODE_VERIFY);
+    return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientFrameRenderTargets::BindAndClearOITLayers(IDeviceContext* pContext, const PBR_Renderer& Renderer) const
+{
+    if (pContext == nullptr)
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+
+    if (!m_OIT || m_pClearOITLayersSRB == nullptr || GetRWOITLayersSRB() == nullptr)
+        return RADIENT_STATUS_OUT_OF_DATE;
+
+    ITextureView*       pTailRTV  = m_OIT.Tail->GetDefaultView(TEXTURE_VIEW_RENDER_TARGET);
+    ITextureView* const pDepthDSV = GetOITDepthDSV();
+    if (pTailRTV == nullptr || (!m_SampleOITDepth && pDepthDSV == nullptr))
+        return RADIENT_STATUS_OUT_OF_DATE;
+
+    pContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    Renderer.ClearOITLayers(pContext, m_pClearOITLayersSRB, m_Size.Width, m_Size.Height);
+    pContext->SetRenderTargets(1, &pTailRTV, pDepthDSV, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+
+    // An empty tail has zero fragments and full transmittance.
+    constexpr float ClearTail[] = {0.f, 0.f, 0.f, 1.f};
+    pContext->ClearRenderTarget(pTailRTV, ClearTail, RESOURCE_STATE_TRANSITION_MODE_VERIFY);
+    return RADIENT_STATUS_OK;
+}
+
+RADIENT_STATUS RadientFrameRenderTargets::BindTransparent(IDeviceContext* pContext, ITextureView* pColorRTV, bool WriteMotionVectors) const
+{
+    if (pContext == nullptr || pColorRTV == nullptr)
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+
+    ITextureView*       RTVs[]    = {pColorRTV, GetGBufferRTV(GBUFFER_TARGET_MOTION_VECTOR)};
+    ITextureView* const pDepthDSV = GetDepthDSV();
+    if (pDepthDSV == nullptr || (WriteMotionVectors && RTVs[1] == nullptr))
+        return RADIENT_STATUS_OUT_OF_DATE;
+
+    pContext->SetRenderTargets(WriteMotionVectors ? 2 : 1, RTVs, pDepthDSV, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    return RADIENT_STATUS_OK;
 }
 
 void RadientFrameRenderTargets::CommitFrame() noexcept

@@ -46,6 +46,8 @@ namespace HLSL
 namespace RadientPostFX
 {
 
+RADIENT_STATUS ToRadientStatus(POST_FX_EXECUTION_STATUS Status);
+
 /// Converts persistent per-view settings to the corresponding Diligent PostFX parameters.
 /// Effect enablement and frame-transient parameters are controlled by the render technique.
 HLSL::ToneMappingAttribs                 MakeToneMappingAttribs(const RadientToneMappingDesc& Desc);
@@ -54,6 +56,9 @@ HLSL::TemporalAntiAliasingAttribs        MakeTemporalAntiAliasingAttribs(const R
 HLSL::ScreenSpaceAmbientOcclusionAttribs MakeSSAOAttribs(const RadientSSAODesc& Desc);
 HLSL::ScreenSpaceReflectionAttribs       MakeSSRAttribs(const RadientSSRDesc& Desc);
 HLSL::DepthOfFieldAttribs                MakeDepthOfFieldAttribs(const RadientDepthOfFieldDesc& Desc);
+
+/// Returns the largest unquantized roughness that passes SSR's UNORM8 threshold test.
+float GetSSRRoughnessCutoff(float Threshold);
 
 /// Returns the Diligent depth-of-field feature flags selected by the view settings.
 DepthOfField::FEATURE_FLAGS GetDepthOfFieldFeatureFlags(const RadientDepthOfFieldDesc& Desc);

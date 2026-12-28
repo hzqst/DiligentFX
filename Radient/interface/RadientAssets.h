@@ -52,6 +52,7 @@ typedef struct IRadientMorphTargetWeights      IRadientMorphTargetWeights;
 typedef struct IDeviceContext                  IDeviceContext;
 
 typedef struct RadientStandardMaterialDefinitionCreateInfo RadientStandardMaterialDefinitionCreateInfo;
+typedef struct RadientMaterialCreateInfo                   RadientMaterialCreateInfo;
 typedef struct RadientSkeletonDesc                         RadientSkeletonDesc;
 typedef struct RadientSkinDesc                             RadientSkinDesc;
 typedef struct RadientAnimationClipDesc                    RadientAnimationClipDesc;
@@ -184,7 +185,13 @@ struct RadientAssetManagerCreateInfo
     RadientAssetManagerDesc Desc DEFAULT_INITIALIZER({});
 
     /// Optional asset resolver used to obtain bytes for URI-backed assets.
-    /// If null, Radient uses a default filesystem resolver.
+    /// If null, Radient routes HTTP/HTTPS URIs to the network resolver and paths
+    /// or file: URIs to the filesystem resolver. Relative references follow BaseURI.
+    /// Absolute filesystem paths, Windows drives, and UNC paths take precedence
+    /// over BaseURI. Other explicit schemes return UNSUPPORTED.
+    /// On Android, the default resolver supports filesystem loading only; network
+    /// requests return UNSUPPORTED. Supply a network resolver with a JVM to enable HTTP.
+    /// A supplied resolver receives requests directly, without automatic routing.
     IRadientAssetResolver* pAssetResolver DEFAULT_INITIALIZER(nullptr);
 };
 typedef struct RadientAssetManagerCreateInfo RadientAssetManagerCreateInfo;
@@ -229,9 +236,12 @@ struct RadientMeshVertexData
     /// Layout of the source vertex buffers. Automatic offsets and strides are
     /// resolved before reading. A three-component POSITION attribute is required.
     /// JOINTS_0 and WEIGHTS_0, when present, occur together with four components
-    /// each; JOINTS_0 uses non-normalized unsigned integers or FLOAT32 components.
+    /// each. JOINTS_0 uses non-normalized UINT8 or UINT16 indices into
+    /// RadientSkinDesc::pJoints. Supply weights in [0, 1] that sum to 1 per vertex.
     /// Integer and FLOAT32 source components support conversion to the renderer's
     /// layout; FLOAT16 conversion is unsupported by the current renderer.
+    /// The default renderer accepts three-component normals or pre-encoded
+    /// octahedral NORMAL values in two normalized INT16 components.
     /// The default empty layout is invalid for vertex-data creation.
     RadientVertexLayoutDesc VertexLayout DEFAULT_INITIALIZER({});
 
@@ -250,6 +260,17 @@ struct RadientMeshVertexData
     /// This defines the vertex domain for indices and morph targets in each
     /// geometry that uses this data.
     Uint32 VertexCount DEFAULT_INITIALIZER(0);
+
+    /// Optional mesh-local, component-wise extrema of the entire decoded POSITION
+    /// stream. The caller guarantees their accuracy. The box is copied during
+    /// creation. Invalid endpoints return RADIENT_STATUS_INVALID_ARGUMENT (see RadientBounds).
+    ///
+    /// If omitted, CreateMesh may skip the bounds scan when every primitive supplies
+    /// pLocalBounds. CreateMeshVertexData prepares whole-stream bounds for future views
+    /// while the source is readable. If a bounds scan encounters a non-finite position,
+    /// source processing fails with RADIENT_STATUS_INVALID_DATA. For asynchronous
+    /// processing, GetRadientAssetLoadStatus reports that failure.
+    const RadientBounds* pPositionBounds DEFAULT_INITIALIZER(nullptr);
 };
 typedef struct RadientMeshVertexData RadientMeshVertexData;
 
@@ -336,6 +357,13 @@ struct RadientMeshPrimitiveCreateInfo
 
     /// Default material for this primitive.
     IRadientMaterialAsset* pMaterial DEFAULT_INITIALIZER(nullptr);
+
+    /// Optional mesh-local box for this draw range. Radient trusts the caller to
+    /// enclose every base position drawn, including those referenced by indexed draws.
+    /// CreateMesh and CreateMeshView copy the box before returning. Invalid
+    /// endpoints return RADIENT_STATUS_INVALID_ARGUMENT (see RadientBounds).
+    /// If omitted, the primitive uses the bounds of its geometry's entire position stream.
+    const RadientBounds* pLocalBounds DEFAULT_INITIALIZER(nullptr);
 };
 typedef struct RadientMeshPrimitiveCreateInfo RadientMeshPrimitiveCreateInfo;
 
@@ -394,6 +422,11 @@ struct RadientMeshGeometryDesc
     /// binding slot. ByteOffset is relative to a vertex record and excludes any
     /// GPU pool or allocation offset. The layout may differ from the source layout
     /// supplied during mesh creation, including attribute encodings and defaults.
+    /// A two-component normalized INT16 NORMAL uses octahedral encoding, with
+    /// (-1, -1) reserved for a zero normal. Packed COLOR_0 and TANGENT values
+    /// use four normalized UINT8 and INT16 components, respectively.
+    /// Packed JOINTS_0 uses four non-normalized UINT16 indices and packed
+    /// WEIGHTS_0 uses four normalized UINT16 components (UNORM16).
     /// The mesh owns the arrays and semantic strings for its lifetime.
     RadientVertexLayoutDesc VertexLayout DEFAULT_INITIALIZER({});
 
@@ -442,6 +475,10 @@ struct RadientMeshPrimitiveDesc
     /// Does not include material overrides applied to scene instances. The mesh
     /// retains the material; this pointer remains valid while the mesh is retained.
     IRadientMaterialAsset* pMaterial DEFAULT_INITIALIZER(nullptr);
+
+    /// Conservative mesh-local bounds of the primitive's draw range before
+    /// morphing, skinning, or entity transforms.
+    RadientBounds LocalBounds DEFAULT_INITIALIZER({});
 };
 typedef struct RadientMeshPrimitiveDesc RadientMeshPrimitiveDesc;
 
@@ -477,8 +514,36 @@ struct RadientMeshAssetDesc
 
     /// Number of elements in pMorphTargets.
     Uint32 MorphTargetCount DEFAULT_INITIALIZER(0);
+
+    /// Union of the LocalBounds of all primitives in the mesh.
+    RadientBounds LocalBounds DEFAULT_INITIALIZER({});
 };
 typedef struct RadientMeshAssetDesc RadientMeshAssetDesc;
+
+
+/// Selects the source of one output component after texture sampling.
+DILIGENT_TYPED_ENUM(RADIENT_TEXTURE_COMPONENT_SWIZZLE, Uint8)
+{
+    /// Use the corresponding input component.
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_IDENTITY = 0,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_ZERO,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_ONE,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_R,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_G,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_B,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_A,
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE_COUNT
+};
+
+/// Each selector reads from the original sampled texel.
+struct RadientTextureComponentMapping
+{
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE R DEFAULT_INITIALIZER(RADIENT_TEXTURE_COMPONENT_SWIZZLE_IDENTITY);
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE G DEFAULT_INITIALIZER(RADIENT_TEXTURE_COMPONENT_SWIZZLE_IDENTITY);
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE B DEFAULT_INITIALIZER(RADIENT_TEXTURE_COMPONENT_SWIZZLE_IDENTITY);
+    RADIENT_TEXTURE_COMPONENT_SWIZZLE A DEFAULT_INITIALIZER(RADIENT_TEXTURE_COMPONENT_SWIZZLE_IDENTITY);
+};
+typedef struct RadientTextureComponentMapping RadientTextureComponentMapping;
 
 
 /// Typed color formats for texture data and texture asset descriptions.
@@ -841,17 +906,17 @@ typedef struct RadientSceneLoadInfo RadientSceneLoadInfo;
 /// Immutable description of an imported scene asset.
 struct RadientSceneAssetDesc
 {
-    /// Array of AnimationClipCount animation clips imported with the scene.
-    /// The array and its pointers remain valid while the scene asset is
-    /// retained. Clips preserve source-animation order, so the array index is
-    /// the stable identity within the scene even when names are empty or
-    /// duplicated. Individual clip name, duration, targets, and channels are
-    /// available through IRadientAnimationClipAsset::GetDesc(). May be null
-    /// when AnimationClipCount is zero.
-    IRadientAnimationClipAsset* const* ppAnimationClips DEFAULT_INITIALIZER(nullptr);
-
-    /// Number of elements in ppAnimationClips.
+    /// Number of imported animation clips accessible through IRadientSceneAsset::GetAnimationClips().
     Uint32 AnimationClipCount DEFAULT_INITIALIZER(0);
+
+    /// Number of imported meshes accessible through IRadientSceneAsset::GetMeshes().
+    Uint32 MeshCount DEFAULT_INITIALIZER(0);
+
+    /// Number of imported materials accessible through IRadientSceneAsset::GetMaterials().
+    Uint32 MaterialCount DEFAULT_INITIALIZER(0);
+
+    /// Number of imported textures accessible through IRadientSceneAsset::GetTextures().
+    Uint32 TextureCount DEFAULT_INITIALIZER(0);
 };
 typedef struct RadientSceneAssetDesc RadientSceneAssetDesc;
 
@@ -893,6 +958,11 @@ DILIGENT_BEGIN_INTERFACE(IRadientAsset, IObject)
 
     /// Returns the concrete asset type.
     VIRTUAL RADIENT_ASSET_TYPE METHOD(GetType)(THIS) CONST PURE;
+
+    /// Returns the optional display name, or nullptr if unnamed. The name
+    /// need not be unique and does not participate in asset identity.
+    /// The returned string remains valid for the lifetime of the asset.
+    VIRTUAL const Char* METHOD(GetName)(THIS) CONST PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -917,8 +987,11 @@ DILIGENT_BEGIN_INTERFACE(IRadientMeshAsset, IRadientAsset)
     VIRTUAL const RadientMeshAssetDesc REF METHOD(GetDesc)(THIS) CONST PURE;
 
     /// Creates mutable weights initialized to the mesh morph-target defaults.
-    /// On success, ppWeights receives a strong reference. Meshes without morph
-    /// targets produce a valid zero-length weight object.
+    /// Returns RADIENT_STATUS_PENDING with *ppWeights set to null while CPU loading
+    /// is pending; retry after loading completes. Load failures are returned without
+    /// creating weights. GPU upload completion is not required.
+    /// On RADIENT_STATUS_OK, ppWeights receives a strong reference. Meshes without
+    /// morph targets produce a valid zero-length weight object.
     VIRTUAL RADIENT_STATUS METHOD(CreateMorphTargetWeights)(THIS_
                                                             IRadientMorphTargetWeights** ppWeights) PURE;
 };
@@ -978,13 +1051,78 @@ DILIGENT_END_INTERFACE
 
 // clang-format off
 
-/// Imported scene/model asset and its immutable animation catalog.
+/// Imported scene/model asset and its immutable resource catalog.
 DILIGENT_BEGIN_INTERFACE(IRadientSceneAsset, IRadientAsset)
 {
     /// Returns the immutable scene asset description. The description is empty
     /// until scene loading completes successfully. The returned reference and
     /// all data it references remain valid while the scene asset is retained.
     VIRTUAL const RadientSceneAssetDesc REF METHOD(GetDesc)(THIS) CONST PURE;
+
+    /// Copies up to ClipCount borrowed clip pointers starting at StartClip in
+    /// source animation order. The index identifies a clip within this asset
+    /// even when names are empty or duplicated. Retain the scene asset or
+    /// AddRef() individual clips to keep them alive.
+    ///
+    /// NumClipsWritten is zero on error, for zero capacity, or when StartClip
+    /// is past the last clip. ppClips may be null only when ClipCount is zero.
+    /// Returns the scene load status if loading is pending or has failed.
+    VIRTUAL RADIENT_STATUS METHOD(GetAnimationClips)(THIS_
+                                                      Uint32                       StartClip,
+                                                      Uint32                       ClipCount,
+                                                      IRadientAnimationClipAsset** ppClips,
+                                                      Uint32 REF                   NumClipsWritten) CONST PURE;
+
+    /// Copies up to MeshCount borrowed mesh pointers starting at StartMesh in
+    /// importer order, skipping empty slots. Multiple nodes referencing the
+    /// same mesh do not add entries. Retain the scene asset or AddRef()
+    /// individual meshes to keep them alive.
+    ///
+    /// NumMeshesWritten is zero on error, for zero capacity, or when StartMesh
+    /// is past the last mesh. ppMeshes may be null only when MeshCount is zero.
+    /// Returns the scene load status if loading is pending or has failed.
+    VIRTUAL RADIENT_STATUS METHOD(GetMeshes)(THIS_
+                                              Uint32               StartMesh,
+                                              Uint32               MeshCount,
+                                              IRadientMeshAsset**  ppMeshes,
+                                              Uint32 REF           NumMeshesWritten) CONST PURE;
+
+    /// Copies up to MaterialCount borrowed material pointers starting at StartMaterial
+    /// in importer order, skipping empty slots. These dense indices are local to
+    /// this catalog and may differ from material animation target indices.
+    /// Retain the scene asset or AddRef() individual materials to keep them alive.
+    ///
+    /// The built-in glTF and OBJ importers include unused authored materials.
+    /// If any primitive uses the asset manager's shared read-only default
+    /// material, they append it once after the authored materials.
+    /// Use IRadientMaterialAsset::IsReadOnly() to check whether edits are allowed.
+    ///
+    /// NumMaterialsWritten is zero on error, for zero capacity, or when StartMaterial
+    /// is past the last material. ppMaterials may be null only when MaterialCount
+    /// is zero. Returns the scene load status if loading is pending or has failed.
+    VIRTUAL RADIENT_STATUS METHOD(GetMaterials)(THIS_
+                                                 Uint32                   StartMaterial,
+                                                 Uint32                   MaterialCount,
+                                                 IRadientMaterialAsset**  ppMaterials,
+                                                 Uint32 REF               NumMaterialsWritten) CONST PURE;
+
+    /// Copies up to TextureCount borrowed texture pointers starting at StartTexture
+    /// in importer order, skipping empty slots. Retain the scene asset or AddRef()
+    /// individual textures to keep them alive.
+    ///
+    /// The catalog includes unused imported textures and excludes engine-provided
+    /// defaults. Imported texture handles remain available even if loading fails
+    /// and the renderer substitutes a fallback. Check each texture's load status
+    /// separately from the scene's.
+    ///
+    /// NumTexturesWritten is zero on error, for zero capacity, or when StartTexture
+    /// is past the last texture. ppTextures may be null only when TextureCount
+    /// is zero. Returns the scene load status if loading is pending or has failed.
+    VIRTUAL RADIENT_STATUS METHOD(GetTextures)(THIS_
+                                                Uint32                  StartTexture,
+                                                Uint32                  TextureCount,
+                                                IRadientTextureAsset**  ppTextures,
+                                                Uint32 REF              NumTexturesWritten) CONST PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -992,7 +1130,11 @@ DILIGENT_END_INTERFACE
 
 #if DILIGENT_C_INTERFACE
 
-#    define IRadientSceneAsset_GetDesc(This) CALL_IFACE_METHOD(RadientSceneAsset, GetDesc, This)
+#    define IRadientSceneAsset_GetDesc(This)                    CALL_IFACE_METHOD(RadientSceneAsset, GetDesc,           This)
+#    define IRadientSceneAsset_GetAnimationClips(This, ...)     CALL_IFACE_METHOD(RadientSceneAsset, GetAnimationClips, This, __VA_ARGS__)
+#    define IRadientSceneAsset_GetMeshes(This, ...)             CALL_IFACE_METHOD(RadientSceneAsset, GetMeshes,         This, __VA_ARGS__)
+#    define IRadientSceneAsset_GetMaterials(This, ...)          CALL_IFACE_METHOD(RadientSceneAsset, GetMaterials,      This, __VA_ARGS__)
+#    define IRadientSceneAsset_GetTextures(This, ...)           CALL_IFACE_METHOD(RadientSceneAsset, GetTextures,       This, __VA_ARGS__)
 
 #endif
 
@@ -1064,12 +1206,11 @@ DILIGENT_BEGIN_INTERFACE(IRadientAssetManager, IObject)
                                                                     const RadientStandardMaterialDefinitionCreateInfo REF DefinitionCI,
                                                                     IRadientMaterialDefinitionAsset**                          ppDefinition) PURE;
 
-    /// Creates a mutable material asset initialized with Definition's default
-    /// parameter values. Definition must be a compatible Radient material
-    /// definition asset. On success, ppMaterial receives a strong reference.
+    /// Creates a mutable material asset initialized with its definition's default
+    /// parameter values. On success, ppMaterial receives a strong reference.
     VIRTUAL RADIENT_STATUS METHOD(CreateMaterial)(THIS_
-                                                  IRadientMaterialDefinitionAsset* pDefinition,
-                                                  IRadientMaterialAsset**          ppMaterial) PURE;
+                                                  const RadientMaterialCreateInfo REF MaterialCI,
+                                                  IRadientMaterialAsset**             ppMaterial) PURE;
 
     /// Starts loading a texture asset from a URI or texture data.
     ///
@@ -1122,7 +1263,8 @@ DILIGENT_BEGIN_INTERFACE(IRadientAssetManager, IObject)
     ///
     /// The method must be called before destroying a GPU-backed asset manager. pContext must be the
     /// device context used by the renderer/update path and must not be used concurrently while Stop()
-    /// is executing.
+    /// is executing. Stop() does not release the internal GPU upload manager's reference to
+    /// the context. That reference is released when the upload manager is destroyed.
     ///
     /// This method does not wait for CPU tasks to finish and does not stop or join the thread pool.
     /// In-flight imports may continue after it returns and retain the manager and its pool.
@@ -1132,6 +1274,28 @@ DILIGENT_BEGIN_INTERFACE(IRadientAssetManager, IObject)
     VIRTUAL RADIENT_STATUS METHOD(Stop)(THIS_
                                         IDeviceContext* pContext) PURE;
 
+    /// Processes queued GPU uploads and updates shared GPU resources without
+    /// beginning a frame. IRadientRenderer::BeginFrame() does this automatically.
+    ///
+    /// Call on the render thread between frames. Serialize calls with rendering
+    /// and Stop(). The internal GPU upload manager retains a strong reference
+    /// to the first context it receives until the upload manager is destroyed.
+    ///
+    /// This method does not flush the context. If rendering is paused, call
+    /// IDeviceContext::Flush() after each batch of updates so upload fences
+    /// can complete and staging pages can be reused.
+    ///
+    /// \param [in] pContext - Immediate context for the asset manager's device.
+    ///                       Use the same context as for rendering and Stop().
+    ///                       May be null for a CPU-only asset manager.
+    ///
+    /// Returns RADIENT_STATUS_OK if the update completed successfully.
+    /// This does not guarantee that all GPU uploads have completed.
+    /// On a CPU-only asset manager the call succeeds without doing any work.
+    /// Returns RADIENT_STATUS_INVALID_ARGUMENT if a GPU-backed manager receives
+    /// a null context, or RADIENT_STATUS_INVALID_OPERATION after Stop().
+    VIRTUAL RADIENT_STATUS METHOD(UpdateGPUResources)(THIS_
+                                                      IDeviceContext* pContext) PURE;
 };
 DILIGENT_END_INTERFACE
 
@@ -1150,6 +1314,7 @@ DILIGENT_END_INTERFACE
 #    define IRadientAssetManager_RegisterSceneAssetImporter(This, ...) CALL_IFACE_METHOD(RadientAssetManager, RegisterSceneAssetImporter, This, __VA_ARGS__)
 #    define IRadientAssetManager_LoadScene(This, ...)          CALL_IFACE_METHOD(RadientAssetManager, LoadScene,      This, __VA_ARGS__)
 #    define IRadientAssetManager_Stop(This, ...)               CALL_IFACE_METHOD(RadientAssetManager, Stop,           This, __VA_ARGS__)
+#    define IRadientAssetManager_UpdateGPUResources(This, ...) CALL_IFACE_METHOD(RadientAssetManager, UpdateGPUResources, This, __VA_ARGS__)
 
 #endif
 

@@ -28,11 +28,32 @@
 
 #include "DebugUtilities.hpp"
 
+#include <cmath>
+
 namespace Diligent
 {
 
 namespace RadientPostFX
 {
+
+RADIENT_STATUS ToRadientStatus(POST_FX_EXECUTION_STATUS Status)
+{
+    switch (Status)
+    {
+        case POST_FX_EXECUTION_STATUS_READY:
+            return RADIENT_STATUS_OK;
+
+        case POST_FX_EXECUTION_STATUS_PENDING:
+            return RADIENT_STATUS_PENDING;
+
+        case POST_FX_EXECUTION_STATUS_FAILED:
+            return RADIENT_STATUS_FAILED;
+
+        default:
+            UNEXPECTED("Unexpected post-FX execution status");
+            return RADIENT_STATUS_INVALID_OPERATION;
+    }
+}
 
 namespace
 {
@@ -126,6 +147,7 @@ HLSL::ScreenSpaceAmbientOcclusionAttribs MakeSSAOAttribs(const RadientSSAODesc& 
 HLSL::ScreenSpaceReflectionAttribs MakeSSRAttribs(const RadientSSRDesc& Desc)
 {
     HLSL::ScreenSpaceReflectionAttribs Attribs;
+    Attribs.RoughnessChannel                   = 3; // Alpha of the SSR response target.
     Attribs.DepthBufferThickness               = Desc.DepthBufferThickness;
     Attribs.RoughnessThreshold                 = Desc.RoughnessThreshold;
     Attribs.MostDetailedMip                    = Desc.MostDetailedMip;
@@ -136,6 +158,23 @@ HLSL::ScreenSpaceReflectionAttribs MakeSSRAttribs(const RadientSSRDesc& Desc)
     Attribs.TemporalVarianceStabilityFactor    = Desc.TemporalVarianceStabilityFactor;
     Attribs.BilateralCleanupSpatialSigmaFactor = Desc.BilateralCleanupSpatialSigmaFactor;
     return Attribs;
+}
+
+float GetSSRRoughnessCutoff(float Threshold)
+{
+    const Uint32 MaxCode = static_cast<Uint32>(Threshold * 255.f);
+    if (MaxCode == 255)
+        return 1.f;
+
+    // Shader round() breaks ties toward the even code. An odd maximum excludes the midpoint.
+    const float Midpoint = static_cast<float>(MaxCode) + 0.5f;
+    const float Cutoff   = Midpoint / 255.f;
+    if ((MaxCode & 1u) != 0)
+        return std::nextafter(Cutoff, 0.f);
+
+    // For an even maximum, the next float may also scale to the same midpoint.
+    const float Next = std::nextafter(Cutoff, 1.f);
+    return Next * 255.f == Midpoint ? Next : Cutoff;
 }
 
 HLSL::DepthOfFieldAttribs MakeDepthOfFieldAttribs(const RadientDepthOfFieldDesc& Desc)

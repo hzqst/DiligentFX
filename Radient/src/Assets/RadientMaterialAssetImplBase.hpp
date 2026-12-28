@@ -28,6 +28,7 @@
 
 #include "Animation/RadientMaterialAnimationDestinationBinding.hpp"
 #include "Assets/RadientAssetURI.hpp"
+#include "Assets/RadientMaterialAssetFactory.hpp"
 #include "Assets/RadientMaterialStorage.hpp"
 
 #include "RadientMaterialChanges.hpp"
@@ -72,13 +73,29 @@ public:
     using TBase     = RefCountedObject<MaterialAssetCombinedInterface<InterfaceType>>;
     using ChangeSet = MaterialChangeSet<SpecializedChangesType>;
 
+    static RefCntAutoPtr<IRadientMaterialAsset> Create(
+        IRadientMaterialDefinitionAsset* pDefinition,
+        RadientHandle                    DefinitionHandle,
+        const MaterialAssetCreateInfo&   CI,
+        IRadientMaterialWriter**         ppInitialWriter)
+    {
+        RefCntAutoPtr<DerivedType> pMaterial{MakeNewRCObj<DerivedType>()(pDefinition, DefinitionHandle, CI)};
+        if (ppInitialWriter != nullptr)
+        {
+            // Only the factory can issue a writer without consulting client edit access.
+            *ppInitialWriter = pMaterial->MakeWriter().Detach();
+        }
+        return pMaterial;
+    }
+
     MaterialAssetImplBase(IReferenceCounters*              pRefCounters,
                           IRadientMaterialDefinitionAsset* pDefinition,
                           RadientHandle                    DefinitionHandle,
-                          const MaterialAssetIdentity&     Identity) :
+                          const MaterialAssetCreateInfo&   CI) :
         TBase{pRefCounters},
         m_URI{MakeRadientAssetURI("material")},
-        m_Storage{pDefinition, DefinitionHandle, Identity}
+        m_Name{CI.Name != nullptr ? CI.Name : ""},
+        m_Storage{pDefinition, DefinitionHandle, CI}
     {
         m_Reference.URI     = m_URI.c_str();
         m_Reference.Version = 1;
@@ -94,7 +111,7 @@ public:
         {
             *ppInterface = static_cast<IMaterialStorageProvider*>(this);
         }
-        else if (IID == IID_RadientAnimationDestination)
+        else if (IID == IID_RadientAnimationDestination && !m_Storage.IsReadOnly())
         {
             *ppInterface = static_cast<IRadientAnimationDestination*>(this);
         }
@@ -123,6 +140,11 @@ public:
         return RADIENT_ASSET_TYPE_MATERIAL;
     }
 
+    virtual const Char* DILIGENT_CALL_TYPE GetName() const override final
+    {
+        return m_Name.empty() ? nullptr : m_Name.c_str();
+    }
+
     virtual IRadientMaterialDefinitionAsset* DILIGENT_CALL_TYPE GetDefinition() const override final
     {
         return m_Storage.GetDefinition();
@@ -133,16 +155,16 @@ public:
         return m_Storage.GetVersion();
     }
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetParameter(RadientMaterialParameterHandle Handle,
-                                                           void*                          pData,
-                                                           Uint32                         DataSize) const override final
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetParameter(const RadientMaterialParameterHandle& Handle,
+                                                           void*                                 pData,
+                                                           Uint32                                DataSize) const override final
     {
         return m_Storage.GetParameter(Handle, pData, DataSize);
     }
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTexture(RadientMaterialParameterHandle Handle,
-                                                         Uint32                         ArrayIndex,
-                                                         IRadientTextureAsset**         ppTexture) const override final
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTexture(const RadientMaterialParameterHandle& Handle,
+                                                         Uint32                                ArrayIndex,
+                                                         IRadientTextureAsset**                ppTexture) const override final
     {
         return m_Storage.GetTexture(Handle, ArrayIndex, ppTexture);
     }
@@ -152,6 +174,8 @@ public:
         if (ppWriter == nullptr)
             return RADIENT_STATUS_INVALID_ARGUMENT;
         *ppWriter = nullptr;
+        if (m_Storage.IsReadOnly())
+            return RADIENT_STATUS_INVALID_OPERATION;
 
         try
         {
@@ -165,6 +189,11 @@ public:
             LOG_ERROR_MESSAGE("Failed to create Radient material writer: ", Error.what());
             return RADIENT_STATUS_FAILED;
         }
+    }
+
+    virtual Bool DILIGENT_CALL_TYPE IsReadOnly() const override final
+    {
+        return m_Storage.IsReadOnly() ? True : False;
     }
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateBinding(
@@ -196,6 +225,7 @@ protected:
 
 private:
     const std::string     m_URI;
+    const std::string     m_Name;
     RadientAssetReference m_Reference;
     MaterialStorage       m_Storage;
     SpecializedStateType  m_SpecializedState;
@@ -237,16 +267,16 @@ public:
     }
     using IObject::QueryInterface;
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetParameter(RadientMaterialParameterHandle Handle,
-                                                           const void*                    pData,
-                                                           Uint32                         DataSize) override final
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetParameter(const RadientMaterialParameterHandle& Handle,
+                                                           const void*                           pData,
+                                                           Uint32                                DataSize) override final
     {
         return m_Changes.Parameters.SetParameter(m_pMaterial->GetStorage(), Handle, pData, DataSize);
     }
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetTexture(RadientMaterialParameterHandle Handle,
-                                                         Uint32                         ArrayIndex,
-                                                         IRadientTextureAsset*          pTexture) override final
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE SetTexture(const RadientMaterialParameterHandle& Handle,
+                                                         Uint32                                ArrayIndex,
+                                                         IRadientTextureAsset*                 pTexture) override final
     {
         return m_Changes.Parameters.SetTexture(m_pMaterial->GetStorage(), Handle, ArrayIndex, pTexture);
     }

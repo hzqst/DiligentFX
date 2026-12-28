@@ -26,8 +26,10 @@
 
 #include "Import/RadientGLTFConverter.hpp"
 
+#include "Assets/RadientVertexLayout.hpp"
 #include "Core/RadientValidation.hpp"
 #include "Math/RadientMath.hpp"
+#include "Math/RadientMeshUtils.hpp"
 #include "RadientAnimation.h"
 #include "RadientMorphTargets.h"
 #include "RadientSkinning.h"
@@ -64,11 +66,13 @@ namespace
 using RadientValidation::CheckedMultiply;
 using RadientValidation::IsAddressableArray;
 
-RefCntAutoPtr<IRadientDataBlob> CreateDocumentDataBlob(const std::shared_ptr<const GLTF::Document>& pDocument,
-                                                       const void*                                  pData,
-                                                       Uint64                                       Size)
+RADIENT_STATUS CreateDocumentDataBlob(const std::shared_ptr<const GLTF::Document>& pDocument,
+                                      const void*                                  pData,
+                                      Uint64                                       Size,
+                                      IRadientDataBlob**                           ppBlob)
 {
-    auto                      pDocumentOwner = std::make_unique<std::shared_ptr<const GLTF::Document>>(pDocument);
+    std::unique_ptr<std::shared_ptr<const GLTF::Document>> pDocumentOwner =
+        std::make_unique<std::shared_ptr<const GLTF::Document>>(pDocument);
     RadientDataBlobCreateInfo BlobCI;
     BlobCI.pData     = pData;
     BlobCI.Size      = Size;
@@ -76,27 +80,30 @@ RefCntAutoPtr<IRadientDataBlob> CreateDocumentDataBlob(const std::shared_ptr<con
     BlobCI.OnDestroy = [](void* pUserData) {
         delete static_cast<std::shared_ptr<const GLTF::Document>*>(pUserData);
     };
-    RefCntAutoPtr<IRadientDataBlob> pBlob;
-    if (CreateRadientDataBlob(BlobCI, RADIENT_DATA_BLOB_STORAGE_MODE_REFERENCE, &pBlob) != RADIENT_STATUS_OK)
-        return {};
-    pDocumentOwner.release();
-    return pBlob;
+    const RADIENT_STATUS Status = CreateRadientDataBlob(BlobCI, RADIENT_DATA_BLOB_STORAGE_MODE_REFERENCE, ppBlob);
+    if (Status == RADIENT_STATUS_OK)
+        pDocumentOwner.release();
+    return Status;
 }
 
-RADIENT_VERTEX_COMPONENT_TYPE ToRadientVertexComponentType(VALUE_TYPE Type)
+bool HasValidAccessorStorage(const GLTF::TinyGltfModelView& GltfModel, int AccessorId)
 {
-    switch (Type)
-    {
-        case VT_INT8: return RADIENT_VERTEX_COMPONENT_TYPE_INT8;
-        case VT_UINT8: return RADIENT_VERTEX_COMPONENT_TYPE_UINT8;
-        case VT_INT16: return RADIENT_VERTEX_COMPONENT_TYPE_INT16;
-        case VT_UINT16: return RADIENT_VERTEX_COMPONENT_TYPE_UINT16;
-        case VT_INT32: return RADIENT_VERTEX_COMPONENT_TYPE_INT32;
-        case VT_UINT32: return RADIENT_VERTEX_COMPONENT_TYPE_UINT32;
-        case VT_FLOAT16: return RADIENT_VERTEX_COMPONENT_TYPE_FLOAT16;
-        case VT_FLOAT32: return RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32;
-        default: return RADIENT_VERTEX_COMPONENT_TYPE_UNKNOWN;
-    }
+    // GetGltfDataInfo assumes valid references and adds the two byte offsets.
+    // Check the reference chain and its enclosing ranges before calling it.
+    const tinygltf::Model& Model = GltfModel.Get();
+    if (AccessorId < 0 || static_cast<size_t>(AccessorId) >= Model.accessors.size())
+        return false;
+
+    const tinygltf::Accessor& Accessor = Model.accessors[AccessorId];
+    if (Accessor.bufferView < 0 || static_cast<size_t>(Accessor.bufferView) >= Model.bufferViews.size())
+        return false;
+
+    const tinygltf::BufferView& View = Model.bufferViews[Accessor.bufferView];
+    if (View.buffer < 0 || static_cast<size_t>(View.buffer) >= Model.buffers.size())
+        return false;
+
+    return Accessor.byteOffset <= View.byteLength &&
+        RadientValidation::IsValidSubrange(View.byteOffset, View.byteLength, Model.buffers[View.buffer].data.size());
 }
 
 RADIENT_INDEX_TYPE ToRadientIndexType(VALUE_TYPE Type)
@@ -107,6 +114,37 @@ RADIENT_INDEX_TYPE ToRadientIndexType(VALUE_TYPE Type)
         case VT_UINT16: return RADIENT_INDEX_TYPE_UINT16;
         case VT_UINT32: return RADIENT_INDEX_TYPE_UINT32;
         default: return RADIENT_INDEX_TYPE_NONE;
+    }
+}
+
+template <typename IndexType>
+void WriteTriangleListIndices(const void* pSourceIndices,
+                              Uint32      SourceCount,
+                              int         PrimitiveMode,
+                              void*       pOutputIndices)
+{
+    const Uint8* const pSource = static_cast<const Uint8*>(pSourceIndices);
+    Uint8* const       pOutput = static_cast<Uint8*>(pOutputIndices);
+    for (Uint32 Triangle = 0; Triangle < SourceCount - 2u; ++Triangle)
+    {
+        // Keep the source triangle parity even when a triangle is degenerate.
+        const Uint32 First  = PrimitiveMode == TINYGLTF_MODE_TRIANGLE_FAN ? 0u : Triangle + (Triangle & 1u);
+        const Uint32 Second = PrimitiveMode == TINYGLTF_MODE_TRIANGLE_FAN ? Triangle + 1u : Triangle + 1u - (Triangle & 1u);
+        const Uint32 Third  = Triangle + 2u;
+        IndexType    Indices[3];
+        if (pSource != nullptr)
+        {
+            std::memcpy(&Indices[0], pSource + size_t{First} * sizeof(IndexType), sizeof(IndexType));
+            std::memcpy(&Indices[1], pSource + size_t{Second} * sizeof(IndexType), sizeof(IndexType));
+            std::memcpy(&Indices[2], pSource + size_t{Third} * sizeof(IndexType), sizeof(IndexType));
+        }
+        else
+        {
+            Indices[0] = static_cast<IndexType>(First);
+            Indices[1] = static_cast<IndexType>(Second);
+            Indices[2] = static_cast<IndexType>(Third);
+        }
+        std::memcpy(pOutput + size_t{Triangle} * sizeof(Indices), Indices, sizeof(Indices));
     }
 }
 
@@ -1655,6 +1693,39 @@ RefCntAutoPtr<IRadientMeshAsset> GetRadientMeshAsset(const GLTF::Mesh& Mesh)
     return RefCntAutoPtr<IRadientMeshAsset>{Mesh.pUserData.RawPtr(), IID_RadientMeshAsset};
 }
 
+// A shared accessor may contain unused vertices. Only finite positions contribute
+// to its box. Each primitive's own range is checked separately by the loader.
+bool ComputeAccessorPositionBounds(const void*    pPositions,
+                                   Uint32         Stride,
+                                   Uint32         Count,
+                                   RadientBounds& Bounds,
+                                   bool&          HasNonFinitePositions)
+{
+    HasNonFinitePositions = false;
+    if (RadientMeshUtils::ComputePositionBounds(pPositions, Stride, Count, Bounds))
+        return true;
+
+    // Recover the finite subset only when the full accessor scan fails.
+    BoundBox Box = BoundBox::Invalid();
+    for (Uint32 i = 0; i < Count; ++i)
+    {
+        const float3 Position = RadientMeshUtils::ReadElement<float3>(pPositions, Stride, i);
+        if (RadientMath::IsFinite(RadientMath::ToRadientFloat3(Position)))
+        {
+            Box = Box.Enclose(Position);
+        }
+        else
+        {
+            HasNonFinitePositions = true;
+        }
+    }
+    if (!Box.IsValid())
+        return false;
+
+    Bounds = RadientMeshUtils::ToRadientBounds(Box);
+    return true;
+}
+
 } // namespace
 
 namespace RadientGLTFConverter
@@ -1673,8 +1744,15 @@ MeshVertexDataResult CreateMeshVertexData(IRadientMeshImportServices&           
     }
 
     const int* pPositionAccessor = GltfPrimitive.GetAttribute(GLTF::PositionAttributeName);
-    if (pPositionAccessor == nullptr)
+    if (pPositionAccessor == nullptr || !HasValidAccessorStorage(GltfModel, *pPositionAccessor))
         return {};
+
+    const GLTF::TinyGltfAccessorView PositionAccessor = GltfModel.GetAccessor(*pPositionAccessor);
+    if (PositionAccessor.Accessor.componentType != TINYGLTF_COMPONENT_TYPE_FLOAT ||
+        PositionAccessor.GetNumComponents() != 3)
+    {
+        return {};
+    }
 
     const auto PositionData = GLTF::GetGltfDataInfo(GltfModel, *pPositionAccessor);
     if (PositionData.pData == nullptr ||
@@ -1700,6 +1778,9 @@ MeshVertexDataResult CreateMeshVertexData(IRadientMeshImportServices&           
         if (pAccessor == nullptr)
             continue;
 
+        if (!HasValidAccessorStorage(GltfModel, *pAccessor))
+            return {};
+
         const auto GltfData = GLTF::GetGltfDataInfo(GltfModel, *pAccessor);
         if (GltfData.pData == nullptr ||
             GltfData.ByteStride <= 0 ||
@@ -1724,17 +1805,20 @@ MeshVertexDataResult CreateMeshVertexData(IRadientMeshImportServices&           
         }
         DataSize += ElementSize;
 
-        const GLTF::TinyGltfBufferViewView View   = GltfModel.GetBufferView(GltfData.Accessor.GetBufferViewId());
-        const GLTF::TinyGltfBufferView     Buffer = GltfModel.GetBuffer(View.GetBufferId());
-        if (!RadientValidation::IsValidSubrange(GltfData.Accessor.GetByteOffset(), DataSize, View.View.byteLength) ||
-            !RadientValidation::IsValidSubrange(View.GetByteOffset(), View.View.byteLength, Buffer.Buffer.data.size()))
+        const GLTF::TinyGltfBufferViewView View = GltfModel.GetBufferView(GltfData.Accessor.GetBufferViewId());
+        if (!RadientValidation::IsValidSubrange(GltfData.Accessor.GetByteOffset(), DataSize, View.View.byteLength))
         {
             return {};
         }
 
-        RefCntAutoPtr<IRadientDataBlob> pBlob = CreateDocumentDataBlob(pDocument, GltfData.pData, DataSize);
-        if (pBlob == nullptr)
-            return {};
+        RefCntAutoPtr<IRadientDataBlob> pBlob;
+        const RADIENT_STATUS            BlobStatus = CreateDocumentDataBlob(pDocument, GltfData.pData, DataSize, &pBlob);
+        if (RADIENT_FAILED(BlobStatus))
+        {
+            MeshVertexDataResult Result;
+            Result.Status = BlobStatus;
+            return Result;
+        }
 
         const Uint32 BufferIndex         = AttributeCount;
         SourceAttributes[AttributeCount] = {
@@ -1754,15 +1838,18 @@ MeshVertexDataResult CreateMeshVertexData(IRadientMeshImportServices&           
     if (AttributeCount == 0)
         return {};
 
-    float3 BBMin;
-    float3 BBMax;
-    if (!GLTF::ComputePrimitiveBoundingBox(PositionData, BBMin, BBMax))
+    // Scan the same bytes used for vertex packing. Accessor extrema may be stale
+    // or describe sparse replacements that packing does not apply.
+    RadientBounds PositionBounds;
+    bool          HasNonFinitePositions = false;
+    if (!ComputeAccessorPositionBounds(PositionData.pData, static_cast<Uint32>(PositionData.ByteStride), VertexCount, PositionBounds, HasNonFinitePositions))
         return {};
 
     RadientMeshVertexData VertexCI;
     VertexCI.VertexLayout    = {SourceAttributes.data(), AttributeCount, SourceBufferLayouts.data(), AttributeCount};
     VertexCI.ppVertexBuffers = SourceBuffers.data();
     VertexCI.VertexCount     = VertexCount;
+    VertexCI.pPositionBounds = &PositionBounds;
 
     MeshVertexDataResult Result;
     Result.Status = MeshImportServices.CreateMeshVertexData(VertexCI, &Result.pVertexData);
@@ -1774,9 +1861,9 @@ MeshVertexDataResult CreateMeshVertexData(IRadientMeshImportServices&           
         return Result;
     }
 
-    Result.VertexCount = VertexCount;
-    Result.BBMin       = BBMin;
-    Result.BBMax       = BBMax;
+    Result.VertexCount           = VertexCount;
+    Result.PositionBounds        = PositionBounds;
+    Result.HasNonFinitePositions = HasNonFinitePositions;
     return Result;
 }
 
@@ -1792,46 +1879,166 @@ MeshIndexDataResult CreateMeshIndexData(IRadientMeshImportServices&             
         return Result;
     }
 
+    const int PrimitiveMode = GltfPrimitive.GetMode();
+    switch (PrimitiveMode)
+    {
+        case TINYGLTF_MODE_TRIANGLES:
+        case TINYGLTF_MODE_TRIANGLE_STRIP:
+        case TINYGLTF_MODE_TRIANGLE_FAN:
+            break;
+
+        case TINYGLTF_MODE_POINTS:
+        case TINYGLTF_MODE_LINE:
+        case TINYGLTF_MODE_LINE_LOOP:
+        case TINYGLTF_MODE_LINE_STRIP:
+        {
+            MeshIndexDataResult Result;
+            Result.Status = RADIENT_STATUS_UNSUPPORTED;
+            return Result;
+        }
+
+        default:
+            return {};
+    }
+
     const int IndexAccessor = GltfPrimitive.GetIndicesId();
-    if (IndexAccessor < 0)
+    if (IndexAccessor < -1 || (IndexAccessor < 0 && PrimitiveMode == TINYGLTF_MODE_TRIANGLES))
         return {};
 
     RefCntAutoPtr<IRadientDataBlob> pIndexBlob;
     RadientMeshIndexData            IndexCI;
-    const auto                      GltfIndexData = GLTF::GetGltfDataInfo(GltfModel, IndexAccessor);
-    if (GltfIndexData.pData == nullptr ||
-        GltfIndexData.ByteStride <= 0 ||
-        GltfIndexData.Count == 0 ||
-        GltfIndexData.Count > (std::numeric_limits<Uint32>::max)())
+    const void*                     pSourceIndices = nullptr;
+    Uint32                          SourceCount    = 0;
+    Uint32                          IndexValueSize = 0;
+    if (IndexAccessor >= 0)
     {
-        return {};
+        if (!HasValidAccessorStorage(GltfModel, IndexAccessor))
+            return {};
+
+        const auto GltfIndexData = GLTF::GetGltfDataInfo(GltfModel, IndexAccessor);
+        if (GltfIndexData.pData == nullptr ||
+            GltfIndexData.ByteStride <= 0 ||
+            GltfIndexData.Count < 3 ||
+            GltfIndexData.Count > (std::numeric_limits<Uint32>::max)())
+        {
+            return {};
+        }
+
+        const VALUE_TYPE IndexType       = GltfIndexData.Accessor.GetComponentType();
+        const Uint32     IndexByteStride = static_cast<Uint32>(GltfIndexData.ByteStride);
+        IndexValueSize                   = GetValueSize(IndexType);
+        IndexCI.IndexType                = ToRadientIndexType(IndexType);
+        if (IndexCI.IndexType == RADIENT_INDEX_TYPE_NONE ||
+            IndexValueSize == 0 ||
+            IndexByteStride != IndexValueSize)
+        {
+            return {};
+        }
+
+        const Uint64                       DataSize = Uint64{GltfIndexData.Count} * IndexValueSize;
+        const GLTF::TinyGltfBufferViewView View     = GltfModel.GetBufferView(GltfIndexData.Accessor.GetBufferViewId());
+        if (!RadientValidation::IsValidSubrange(GltfIndexData.Accessor.GetByteOffset(), DataSize, View.View.byteLength))
+        {
+            return {};
+        }
+
+        SourceCount    = static_cast<Uint32>(GltfIndexData.Count);
+        pSourceIndices = GltfIndexData.pData;
+        if (PrimitiveMode == TINYGLTF_MODE_TRIANGLES)
+        {
+            // Retain only complete triangles; the trailing one or two indices
+            // do not contribute to the uploaded data or its cache identity.
+            SourceCount -= SourceCount % 3;
+            const RADIENT_STATUS BlobStatus = CreateDocumentDataBlob(pDocument, pSourceIndices, Uint64{SourceCount} * IndexValueSize, &pIndexBlob);
+            if (RADIENT_FAILED(BlobStatus))
+            {
+                MeshIndexDataResult Result;
+                Result.Status = BlobStatus;
+                return Result;
+            }
+            IndexCI.IndexCount = SourceCount;
+        }
+    }
+    else
+    {
+        const int* pPositionAccessor = GltfPrimitive.GetAttribute(GLTF::PositionAttributeName);
+        if (pPositionAccessor == nullptr || *pPositionAccessor < 0 ||
+            static_cast<size_t>(*pPositionAccessor) >= GltfModel.GetAccessorCount())
+        {
+            return {};
+        }
+
+        const GLTF::TinyGltfAccessorView PositionAccessor = GltfModel.GetAccessor(*pPositionAccessor);
+        if (PositionAccessor.GetCount() < 3 ||
+            PositionAccessor.GetCount() > (std::numeric_limits<Uint32>::max)())
+        {
+            return {};
+        }
+
+        SourceCount = static_cast<Uint32>(PositionAccessor.GetCount());
+        if (SourceCount - 1u <= (std::numeric_limits<Uint16>::max)())
+        {
+            IndexCI.IndexType = RADIENT_INDEX_TYPE_UINT16;
+            IndexValueSize    = sizeof(Uint16);
+        }
+        else
+        {
+            IndexCI.IndexType = RADIENT_INDEX_TYPE_UINT32;
+            IndexValueSize    = sizeof(Uint32);
+        }
     }
 
-    const VALUE_TYPE IndexType       = GltfIndexData.Accessor.GetComponentType();
-    const Uint32     IndexValueSize  = GetValueSize(IndexType);
-    const Uint32     IndexByteStride = static_cast<Uint32>(GltfIndexData.ByteStride);
-    IndexCI.IndexType                = ToRadientIndexType(IndexType);
-    if (IndexCI.IndexType == RADIENT_INDEX_TYPE_NONE ||
-        IndexValueSize == 0 ||
-        IndexByteStride != IndexValueSize)
+    if (PrimitiveMode != TINYGLTF_MODE_TRIANGLES)
     {
-        return {};
+        const Uint64 IndexCount = Uint64{SourceCount - 2u} * 3u;
+        const Uint64 DataSize   = IndexCount * IndexValueSize;
+        // The index source widens uint8 indices to uint16 for GPU storage.
+        const Uint64 GPUDataSize = IndexCount * (IndexCI.IndexType == RADIENT_INDEX_TYPE_UINT8 ? sizeof(Uint16) : IndexValueSize);
+        if (IndexCount > (std::numeric_limits<Uint32>::max)() ||
+            GPUDataSize > (std::numeric_limits<Uint32>::max)() ||
+            DataSize > std::vector<Uint8>{}.max_size())
+        {
+            return {};
+        }
+
+        RadientDataBlobCreateInfo BlobCI;
+        BlobCI.Size = DataSize;
+        RefCntAutoPtr<IRadientMutableDataBlob> pMutableIndexBlob;
+        MeshIndexDataResult                    Result;
+        Result.Status = CreateRadientMutableDataBlob(BlobCI, &pMutableIndexBlob);
+        if (RADIENT_FAILED(Result.Status))
+            return Result;
+
+        void* pOutputIndices = nullptr;
+        Result.Status        = pMutableIndexBlob->BeginWrite(&pOutputIndices);
+        if (RADIENT_FAILED(Result.Status))
+            return Result;
+
+        switch (IndexCI.IndexType)
+        {
+            case RADIENT_INDEX_TYPE_UINT8:
+                WriteTriangleListIndices<Uint8>(pSourceIndices, SourceCount, PrimitiveMode, pOutputIndices);
+                break;
+
+            case RADIENT_INDEX_TYPE_UINT16:
+                WriteTriangleListIndices<Uint16>(pSourceIndices, SourceCount, PrimitiveMode, pOutputIndices);
+                break;
+
+            case RADIENT_INDEX_TYPE_UINT32:
+                WriteTriangleListIndices<Uint32>(pSourceIndices, SourceCount, PrimitiveMode, pOutputIndices);
+                break;
+
+            default:
+                UNEXPECTED("Unexpected GLTF index type");
+                break;
+        }
+        Result.Status = pMutableIndexBlob->EndWrite();
+        if (RADIENT_FAILED(Result.Status))
+            return Result;
+
+        pIndexBlob         = pMutableIndexBlob;
+        IndexCI.IndexCount = static_cast<Uint32>(IndexCount);
     }
-
-    const Uint64                       DataSize = Uint64{GltfIndexData.Count} * IndexValueSize;
-    const GLTF::TinyGltfBufferViewView View     = GltfModel.GetBufferView(GltfIndexData.Accessor.GetBufferViewId());
-    const GLTF::TinyGltfBufferView     Buffer   = GltfModel.GetBuffer(View.GetBufferId());
-    if (!RadientValidation::IsValidSubrange(GltfIndexData.Accessor.GetByteOffset(), DataSize, View.View.byteLength) ||
-        !RadientValidation::IsValidSubrange(View.GetByteOffset(), View.View.byteLength, Buffer.Buffer.data.size()))
-    {
-        return {};
-    }
-
-    pIndexBlob = CreateDocumentDataBlob(pDocument, GltfIndexData.pData, DataSize);
-    if (pIndexBlob == nullptr)
-        return {};
-
-    IndexCI.IndexCount   = static_cast<Uint32>(GltfIndexData.Count);
     IndexCI.pIndexBuffer = pIndexBlob;
 
     MeshIndexDataResult Result;

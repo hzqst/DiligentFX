@@ -37,6 +37,8 @@
 namespace Diligent
 {
 
+class RadientSceneInstantiationImpl;
+
 class RadientSceneImporterImpl final : public ObjectBase<IRadientSceneImporter>
 {
 public:
@@ -55,21 +57,24 @@ public:
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE ImportScene(const RadientSceneLoadInfo&        LoadInfo,
                                                           const RadientSceneInstantiateInfo& InstantiateInfo,
                                                           IRadientSceneAsset**               ppScene,
-                                                          RadientEntityID&                   RootEntity) override final;
+                                                          RadientEntityID&                   RootEntity,
+                                                          IRadientSceneInstantiation**       ppInstantiation) override final;
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE InstantiateScene(IRadientSceneAsset*                pScene,
                                                                const RadientSceneInstantiateInfo& InstantiateInfo,
-                                                               RadientEntityID&                   RootEntity) override final;
+                                                               RadientEntityID&                   RootEntity,
+                                                               IRadientSceneInstantiation**       ppInstantiation) override final;
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE ProcessPendingImports() override final;
 
 private:
     struct PendingSceneInstantiation
     {
-        RefCntAutoPtr<IRadientSceneAsset>        pModel;
-        RefCntAutoPtr<IRadientAnimationRegistry> pAnimationRegistry;
-        Uint32                                   SceneIndex = InvalidRadientSceneIndex;
-        RadientEntityID                          RootEntity = InvalidRadientEntityID;
+        RefCntAutoPtr<IRadientSceneAsset>            pModel;
+        RefCntAutoPtr<IRadientAnimationRegistry>     pAnimationRegistry;
+        RefCntAutoPtr<RadientSceneInstantiationImpl> pInstantiation;
+        Uint32                                       SceneIndex = InvalidRadientSceneIndex;
+        RadientEntityID                              RootEntity = InvalidRadientEntityID;
     };
 
     RADIENT_STATUS ValidateAnimationRegistry(IRadientAnimationRegistry* pAnimationRegistry) const;
@@ -78,14 +83,11 @@ private:
                                    const RadientSceneInstantiateInfo& InstantiateInfo,
                                    RadientEntityID&                   RootEntity);
 
-    RADIENT_STATUS PopulateSceneRoot(IRadientSceneAsset*        pModel,
-                                     Uint32                     SceneIndex,
-                                     RadientEntityID            RootEntity,
-                                     IRadientAnimationRegistry* pAnimationRegistry);
-
-    void AddPendingSceneInstantiation(IRadientSceneAsset*                pModel,
-                                      const RadientSceneInstantiateInfo& InstantiateInfo,
-                                      RadientEntityID                    RootEntity);
+    RADIENT_STATUS PopulateSceneRoot(IRadientSceneAsset*            pModel,
+                                     Uint32                         SceneIndex,
+                                     RadientEntityID                RootEntity,
+                                     IRadientAnimationRegistry*     pAnimationRegistry,
+                                     RadientSceneInstantiationImpl* pInstantiation);
 
     RefCntAutoPtr<IRadientAssetManager> m_pAssetManager;
     RefCntAutoPtr<IRadientSceneWriter>  m_pWriter;

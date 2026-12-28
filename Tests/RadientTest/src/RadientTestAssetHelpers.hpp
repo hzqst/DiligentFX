@@ -65,6 +65,11 @@ public:
         return m_Ref;
     }
 
+    virtual const Char* DILIGENT_CALL_TYPE GetName() const override final
+    {
+        return nullptr;
+    }
+
     virtual RADIENT_ASSET_TYPE DILIGENT_CALL_TYPE GetType() const override final
     {
         return AssetType;
@@ -136,6 +141,71 @@ public:
         static const RadientSceneAssetDesc Desc{};
         return Desc;
     }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetAnimationClips(Uint32, Uint32 ClipCount, IRadientAnimationClipAsset** ppClips, Uint32& NumClipsWritten) const override final
+    {
+        NumClipsWritten = 0;
+        return ppClips != nullptr || ClipCount == 0 ? RADIENT_STATUS_OK : RADIENT_STATUS_INVALID_ARGUMENT;
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetMeshes(Uint32, Uint32 MeshCount, IRadientMeshAsset** ppMeshes, Uint32& NumMeshesWritten) const override final
+    {
+        NumMeshesWritten = 0;
+        return ppMeshes != nullptr || MeshCount == 0 ? RADIENT_STATUS_OK : RADIENT_STATUS_INVALID_ARGUMENT;
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetMaterials(Uint32, Uint32 MaterialCount, IRadientMaterialAsset** ppMaterials, Uint32& NumMaterialsWritten) const override final
+    {
+        NumMaterialsWritten = 0;
+        return ppMaterials != nullptr || MaterialCount == 0 ? RADIENT_STATUS_OK : RADIENT_STATUS_INVALID_ARGUMENT;
+    }
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTextures(Uint32, Uint32 TextureCount, IRadientTextureAsset** ppTextures, Uint32& NumTexturesWritten) const override final
+    {
+        NumTexturesWritten = 0;
+        return ppTextures != nullptr || TextureCount == 0 ? RADIENT_STATUS_OK : RADIENT_STATUS_INVALID_ARGUMENT;
+    }
+};
+
+// Keep the wrapper's identity while forwarding private interfaces to the real material.
+class TestMaterialAssetWrapper : public ObjectBase<IRadientMaterialAsset>
+{
+public:
+    TestMaterialAssetWrapper(IReferenceCounters* Counters, IRadientMaterialAsset* Material) :
+        ObjectBase<IRadientMaterialAsset>{Counters},
+        m_Material{Material}
+    {}
+
+    void DILIGENT_CALL_TYPE QueryInterface(const INTERFACE_ID& IID, IObject** Object) override
+    {
+        if (Object == nullptr)
+            return;
+        if (IID == IID_Unknown || IID == IID_RadientAsset || IID == IID_RadientMaterialAsset)
+        {
+            *Object = this;
+            AddRef();
+        }
+        else
+            m_Material->QueryInterface(IID, Object);
+    }
+    const RadientAssetReference& DILIGENT_CALL_TYPE     GetReference() const override { return m_Material->GetReference(); }
+    const Char* DILIGENT_CALL_TYPE                      GetName() const override { return m_Material->GetName(); }
+    RADIENT_ASSET_TYPE DILIGENT_CALL_TYPE               GetType() const override { return m_Material->GetType(); }
+    IRadientMaterialDefinitionAsset* DILIGENT_CALL_TYPE GetDefinition() const override { return m_Material->GetDefinition(); }
+    Uint64 DILIGENT_CALL_TYPE                           GetVersion() const override { return m_Material->GetVersion(); }
+    RADIENT_STATUS DILIGENT_CALL_TYPE                   GetParameter(const RadientMaterialParameterHandle& Handle, void* Data, Uint32 Size) const override
+    {
+        return m_Material->GetParameter(Handle, Data, Size);
+    }
+    RADIENT_STATUS DILIGENT_CALL_TYPE GetTexture(const RadientMaterialParameterHandle& Handle, Uint32 Index, IRadientTextureAsset** Texture) const override
+    {
+        return m_Material->GetTexture(Handle, Index, Texture);
+    }
+    RADIENT_STATUS DILIGENT_CALL_TYPE CreateWriter(IRadientMaterialWriter** Writer) override { return m_Material->CreateWriter(Writer); }
+    Bool DILIGENT_CALL_TYPE           IsReadOnly() const override { return m_Material->IsReadOnly(); }
+
+private:
+    RefCntAutoPtr<IRadientMaterialAsset> m_Material;
 };
 
 class TestMaterialAsset final : public TestRadientAssetBase<IRadientMaterialAsset, IID_RadientMaterialAsset, RADIENT_ASSET_TYPE_MATERIAL>
@@ -154,14 +224,14 @@ public:
         return GetReference().Version;
     }
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetParameter(RadientMaterialParameterHandle,
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetParameter(const RadientMaterialParameterHandle&,
                                                            void*,
                                                            Uint32) const override final
     {
         return RADIENT_STATUS_INVALID_OPERATION;
     }
 
-    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTexture(RadientMaterialParameterHandle,
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE GetTexture(const RadientMaterialParameterHandle&,
                                                          Uint32,
                                                          IRadientTextureAsset** ppTexture) const override final
     {
@@ -169,6 +239,11 @@ public:
             return RADIENT_STATUS_INVALID_ARGUMENT;
         *ppTexture = nullptr;
         return RADIENT_STATUS_INVALID_OPERATION;
+    }
+
+    virtual Bool DILIGENT_CALL_TYPE IsReadOnly() const override final
+    {
+        return True;
     }
 
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateWriter(IRadientMaterialWriter** ppWriter) override final

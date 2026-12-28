@@ -37,14 +37,7 @@
 
 #include "RefCntAutoPtr.hpp"
 
-#ifdef _MSC_VER
-#    pragma warning(push)
-#    pragma warning(disable : 4244) // 'argument': conversion from 'int' to 'unsigned char', possible loss of data
-#endif
-#include "absl/container/flat_hash_map.h"
-#ifdef _MSC_VER
-#    pragma warning(pop)
-#endif
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
 
 #include <deque>
 #include <memory>
@@ -90,9 +83,9 @@ struct RadientDrawableSlot
 
     RadientEntityID Entity = InvalidRadientEntityID;
 
-    Uint32                   Generation = 0;
-    bool                     IsIndexed  = false;
-    PBR_Renderer::ALPHA_MODE AlphaMode  = PBR_Renderer::ALPHA_MODE_OPAQUE;
+    Uint32              Generation   = 0;
+    bool                IsIndexed    = false;
+    RadientDrawListType DrawListType = RadientDrawListType::Opaque;
 
     const RadientMeshRendererComponent* pRenderer         = nullptr;
     const RadientMatrix4x4*             pWorldMatrix      = nullptr;
@@ -108,6 +101,8 @@ struct RadientDrawableSlot
     IVertexPool*         pVertexPool      = nullptr;
     IBufferSuballocator* pIndexAllocator  = nullptr;
     Uint32               VertexBufferMask = 0;
+
+    Uint32 PrimitiveIndex = 0;
 
     PBR_Renderer::PSO_FLAGS VertexAttribFlags = PBR_Renderer::PSO_FLAG_NONE;
 
@@ -187,7 +182,7 @@ public:
 //          v                                           |
 //      m_DrawableSlots[DrawableID] <-------------------+
 //          |
-//          +--> m_DrawLists[AlphaMode] -> RadientDrawItem{DrawableID}
+//          +--> m_DrawLists[DrawListType] -> RadientDrawItem{DrawableID}
 //          |
 //          +--> m_DrawableChanges     -> Added/Updated/Removed DrawableID
 //
@@ -229,14 +224,21 @@ public:
         return m_DrawLists;
     }
 
-    const RadientDrawList& GetDrawList(PBR_Renderer::ALPHA_MODE AlphaMode) const
+    const RadientDrawList& GetDrawList(RadientDrawListType Type) const
     {
-        return m_DrawLists.GetDrawList(AlphaMode);
+        return m_DrawLists.GetDrawList(Type);
     }
 
+    /// Changes accumulate across scene and material synchronization until consumed.
     const std::vector<RadientDrawableChange>& GetDrawableChanges() const
     {
         return m_DrawableChanges;
+    }
+
+    /// Clears changes after the geometry pass has synchronized its batches.
+    void ClearDrawableChanges()
+    {
+        m_DrawableChanges.clear();
     }
 
     const RadientLightLists& GetLightList() const
@@ -286,7 +288,8 @@ public:
         }
 
         const RadientDrawableSlot& Slot = m_DrawableSlots[DrawableID];
-        VERIFY(Slot.IsValid(), "Drawable ID ", DrawableID, " is not valid");
+        // Unconsumed changes may reference a slot removed by a later synchronization.
+        // The geometry pass invalidates its old batch entry when this returns null.
         return Slot.IsValid() ? &Slot : nullptr;
     }
 
@@ -327,6 +330,10 @@ private:
 
         // True while this entity is waiting for its mesh asset to become drawable.
         bool PendingResolution = false;
+
+        // The scene updates *pRenderer in place. Keep the index used to expand this record.
+        Uint32 PrimitiveIndex           = RADIENT_ALL_PRIMITIVES;
+        Uint64 MaterialBindingsRevision = 0;
 
         // Drawable IDs produced from this renderable's mesh primitives.
         std::vector<RadientDrawableID> DrawableIDs;
@@ -379,6 +386,7 @@ private:
         const RadientTesseraMaterialResolveContext& MaterialResolveContext);
     void ProcessRenderableMeshRemoved(RadientEntityID Entity);
     void ResolvePendingRenderableMeshes(
+        const RadientSceneState&                    State,
         const RadientTesseraMaterialResolveContext& MaterialResolveContext);
 
     void UpdateRenderableSkin(RenderableRecord&           Record,
@@ -398,11 +406,15 @@ private:
     bool TryExpandRenderable(
         RadientEntityID                             Entity,
         RenderableRecord&                           Record,
+        const RadientMaterialBindingsComponent*     pBindings,
         const RadientTesseraMaterialResolveContext& MaterialResolveContext);
 
     RadientDrawableID AllocateDrawableID();
 
     void FreeDrawableID(RadientDrawableID DrawableID);
+    void UpdateExistingPrimitiveMaterials(RenderableRecord& Record, size_t FirstPrimitive, std::vector<RadientTesseraMaterialDataMap::ValueHandle>& MaterialData);
+    void RefreshDrawableSceneReferences(RadientDrawableID DrawableID, const RenderableRecord& Record);
+    void UpdateDrawListMembership(RadientDrawableID DrawableID, RadientDrawListType Type);
     void RemoveDrawableFromDrawList(RadientDrawableID DrawableID);
     void AttachDrawableMaterial(RadientDrawableID DrawableID);
     void DetachDrawableMaterial(RadientDrawableID DrawableID);
@@ -437,10 +449,11 @@ private:
     using MorphDataCache = absl::flat_hash_map<IRadientMorphTargetWeights*, MorphDataCacheEntry>;
     MorphDataCache m_MorphDataCache;
 
-    // Rebuilt only when drawable attachments or effective visibility change.
+    // Rebuilt only when skin or morph membership or effective visibility changes.
     // Frame preparation touches no completely hidden skin/pose pairs or morph weights.
     std::vector<RadientTesseraSkinData*>  m_VisibleSkinData;
     std::vector<RadientTesseraMorphData*> m_VisibleMorphData;
+    bool                                  m_DeformationAttachmentsChanged = false;
 
     // Renderer-specific material data is retained only while an entity waits
     // for all of its primitive materials to become GPU-ready.

@@ -200,7 +200,7 @@ struct PBRRendererShaderParameters
     int   LightCount;
     float Time;
     int   DebugView;
-    float Padding0;
+    float TransmissionBufferLastMip; // Last mip generated for this frame, relative to the bound view
     
     float4 UnshadedColor;
     float4 HighlightColor;
@@ -220,9 +220,9 @@ struct PBRMaterialBasicAttribs
     float EmissiveFactorB;
     float NormalScale;
 
-    float SpecularFactorR;
-    float SpecularFactorG;
-    float SpecularFactorB;
+    float IOR_or_SpecularFactorR;
+    float Unused_or_SpecularFactorG;
+    float Unused_or_SpecularFactorB;
     float ClearcoatNormalScale;
 
     int   Workflow;
@@ -230,7 +230,7 @@ struct PBRMaterialBasicAttribs
     float AlphaMaskCutoff;
     float MetallicFactor;
 
-    float RoughnessFactor;
+    float RoughnessFactor_or_GlossinessFactor;
     float OcclusionFactor;
     float ClearcoatFactor;
     float ClearcoatRoughnessFactor;
@@ -289,8 +289,8 @@ struct PBRMaterialIridescenceAttribs
 struct PBRMaterialTransmissionAttribs
 {
     float Factor;
-    float IOR;
-    float SceneColorMaxMip;
+    float Padding0;
+    float Padding1;
     float Padding2;
 };
 #ifdef CHECK_STRUCT_ALIGNMENT

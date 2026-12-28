@@ -69,11 +69,24 @@ RADIENT_STATUS OpenAsset(IRadientAssetResolver*         pResolver,
         RADIENT_STATUS_FAILED;
 }
 
-// Creates the built-in resolver for filesystem paths and file:// URIs.
-RefCntAutoPtr<IRadientAssetResolver> CreateDefaultRadientAssetResolver()
+RADIENT_STATUS CreateRadientFilesystemAssetResolver(const RadientFilesystemAssetResolverCreateInfo& CreateInfo,
+                                                    IRadientAssetResolver**                         ppResolver)
 {
-    return RefCntAutoPtr<RadientFilesystemAssetResolver>{
-        MakeNewRCObj<RadientFilesystemAssetResolver>()()};
+    if (ppResolver == nullptr)
+        return RADIENT_STATUS_INVALID_ARGUMENT;
+    *ppResolver = nullptr;
+    try
+    {
+        if (CreateInfo.BaseDirectory != nullptr && RadientFilesystemAssetResolver::HasURIScheme(CreateInfo.BaseDirectory))
+            return RADIENT_STATUS_INVALID_ARGUMENT;
+        RefCntAutoPtr<IRadientAssetResolver> pResolver{MakeNewRCObj<RadientFilesystemAssetResolver>()(CreateInfo)};
+        *ppResolver = pResolver.Detach();
+        return RADIENT_STATUS_OK;
+    }
+    catch (...)
+    {
+        return RADIENT_STATUS_FAILED;
+    }
 }
 
 // Preserve a user resolver when supplied, otherwise provide the built-in resolver.
@@ -89,6 +102,20 @@ RefCntAutoPtr<IRadientAssetResolver> GetRadientAssetResolverOrDefault(IRadientAs
 
 extern "C"
 {
+
+    Diligent::RADIENT_STATUS Diligent_CreateRadientNetworkAssetResolver(
+        const Diligent::RadientNetworkAssetResolverCreateInfo& Info,
+        Diligent::IRadientAssetResolver**                      Resolver)
+    {
+        return Diligent::CreateRadientNetworkAssetResolver(Info, Resolver);
+    }
+
+    Diligent::RADIENT_STATUS Diligent_CreateRadientFilesystemAssetResolver(
+        const Diligent::RadientFilesystemAssetResolverCreateInfo& CreateInfo,
+        Diligent::IRadientAssetResolver**                         ppResolver)
+    {
+        return Diligent::CreateRadientFilesystemAssetResolver(CreateInfo, ppResolver);
+    }
 
     Diligent::RADIENT_STATUS Diligent_CheckAsset(
         Diligent::IRadientAssetResolver*         pResolver,

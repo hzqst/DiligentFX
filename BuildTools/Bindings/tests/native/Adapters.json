@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "optional_outputs": {
+    "Diligent::IMarshalBaseOverrides::ReadValue": {
+      "parameter": "pCount",
+      "method": "ReadValueWithCount"
+    },
+    "Diligent::IMarshalMutableObject::ReadSize": {
+      "parameter": "ppObject",
+      "method": "ReadSizeWithObject"
+    }
+  },
+  "scoped_bytes": {
+    "Diligent::IMarshalBytes::MapRead": {
+      "release": "UnmapRead",
+      "size": "Size",
+      "success": 0
+    },
+    "Diligent::IMarshalBytes::MapWrite": {
+      "release": "UnmapWrite",
+      "size": "Size",
+      "success": 3
+    }
+  },
+  "field_count_functions": {
+    "Diligent::MarshalNestedCountDesc::pComputed": "Diligent::GetComputedCount",
+    "Diligent::MarshalComputedBufferDesc::pBytes": "Diligent::GetComputedBufferByteCount"
+  },
+  "field_policies": {
+    "Diligent::MarshalNestedCountDesc": {
+      "pComputed": {
+        "binding": "automatic"
+      }
+    },
+    "Diligent::MarshalComputedBufferDesc": {
+      "pBytes": {
+        "binding": "automatic"
+      }
+    }
+  }
+}

@@ -66,6 +66,11 @@ public:
     virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateRenderer(const RadientRendererDesc& Desc,
                                                              IRadientRenderer**         ppRenderer) override final;
 
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreateRenderTarget(const RadientRenderTargetDesc& Desc,
+                                                                 IRadientRenderTarget**         ppTarget) override final;
+
+    virtual RADIENT_STATUS DILIGENT_CALL_TYPE CreatePixelReadback(IRadientPixelReadback** ppReadback) override final;
+
 private:
     RefCntAutoPtr<IThreadPool>             m_pThreadPool;
     RefCntAutoPtr<IRadientBackend>         m_pBackend;

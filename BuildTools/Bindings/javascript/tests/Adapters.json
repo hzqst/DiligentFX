@@ -1,0 +1,4 @@
+{
+  "extends": "../../tests/native/Adapters.json",
+  "schema_version": 1
+}

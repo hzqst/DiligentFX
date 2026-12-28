@@ -27,6 +27,7 @@
 #include "RadientStandardMaterialParameters.h"
 #include "Assets/RadientAssetManagerImpl.hpp"
 #include "Assets/RadientMaterialDefinitionImpl.hpp"
+#include "Render/RadientMaterialFeatures.hpp"
 
 #include "GLTFBuilder.hpp"
 #include "GLTFLoader.hpp"
@@ -49,6 +50,11 @@
 
 using namespace Diligent;
 using namespace Diligent::Testing;
+
+extern "C" RADIENT_STATUS RadientStandardMaterialParameters_SetBaseColorFromC(
+    const IRadientMaterialDefinitionAsset* pDefinition,
+    IRadientMaterialWriter*                pWriter,
+    IRadientTextureAsset*                  pTexture);
 
 namespace
 {
@@ -93,6 +99,7 @@ GLTF::Material MakeExtendedPBRMaterial()
     Material.Attribs.AlphaMode                = GLTF::Material::ALPHA_MODE_MASK;
     Material.Attribs.AlphaCutoff              = 0.25f;
     Material.Attribs.MetallicFactor           = 0.35f;
+    Material.Attribs.IOR                      = 1.45f;
     Material.Attribs.RoughnessFactor          = 0.45f;
     Material.Attribs.OcclusionFactor          = 0.55f;
     Material.Attribs.ClearcoatFactor          = 0.65f;
@@ -120,7 +127,6 @@ GLTF::Material MakeExtendedPBRMaterial()
 
     Material.Transmission         = std::make_unique<GLTF::Material::TransmissionShaderAttribs>();
     Material.Transmission->Factor = 0.86f;
-    Material.Transmission->IOR    = 1.45f;
 
     Material.Volume                      = std::make_unique<GLTF::Material::VolumeShaderAttribs>();
     Material.Volume->ThicknessFactor     = 0.96f;
@@ -148,16 +154,15 @@ GLTF::Material MakeExtendedPBRMaterial()
 
 GLTF::Material MakeSpecularGlossinessMaterial()
 {
-    GLTF::Material Material;
-    Material.Attribs.Workflow        = GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS;
-    Material.Attribs.BaseColorFactor = float4{0.15f, 0.25f, 0.35f, 0.45f};
-    Material.Attribs.SpecularFactor  = float3{0.55f, 0.65f, 0.75f};
-    Material.Attribs.RoughnessFactor = 0.85f; // Carries glossiness for this workflow.
-    Material.Attribs.EmissiveFactor  = float3{0.12f, 0.23f, 0.34f};
-    Material.Attribs.NormalScale     = 0.46f;
-    Material.Attribs.OcclusionFactor = 0.57f;
-    Material.Attribs.AlphaMode       = GLTF::Material::ALPHA_MODE_MASK;
-    Material.Attribs.AlphaCutoff     = 0.68f;
+    GLTF::Material Material{GLTF::Material::PBR_WORKFLOW_SPEC_GLOSS};
+    Material.Attribs.BaseColorFactor  = float4{0.15f, 0.25f, 0.35f, 0.45f};
+    Material.Attribs.SpecularFactor   = float3{0.55f, 0.65f, 0.75f};
+    Material.Attribs.GlossinessFactor = 0.85f;
+    Material.Attribs.EmissiveFactor   = float3{0.12f, 0.23f, 0.34f};
+    Material.Attribs.NormalScale      = 0.46f;
+    Material.Attribs.OcclusionFactor  = 0.57f;
+    Material.Attribs.AlphaMode        = GLTF::Material::ALPHA_MODE_MASK;
+    Material.Attribs.AlphaCutoff      = 0.68f;
 
     static constexpr std::array TextureAttribIds{
         GLTF::DefaultDiffuseTextureAttribId,
@@ -255,7 +260,7 @@ RefCntAutoPtr<IRadientMaterialAsset> CreateStandardMaterialAsset(
         return {};
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    Status = AssetManager.CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty());
+    Status = AssetManager.CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty());
     EXPECT_EQ(Status, RADIENT_STATUS_OK);
     if (Status != RADIENT_STATUS_OK)
         return {};
@@ -266,7 +271,7 @@ RefCntAutoPtr<IRadientMaterialAsset> CreateStandardMaterialAsset(
     if (Status != RADIENT_STATUS_OK)
         return {};
 
-    Status = RadientGLTFConverter::PopulateMaterial(Material, nullptr, 0, *pDefinition, *pWriter);
+    Status = RadientGLTFConverter::PopulateMaterial(Material, {}, *pDefinition, *pWriter);
     EXPECT_EQ(Status, RADIENT_STATUS_OK);
     if (Status != RADIENT_STATUS_OK)
         return {};
@@ -285,9 +290,10 @@ void ExpectShaderDataMatchesGLTF(const GLTF::Material&  Material,
     ASSERT_NE(pDefinition, nullptr);
 
     const PBR_Renderer::PSO_FLAGS Flags =
-        Material.Attribs.Workflow == GLTF::Material::PBR_WORKFLOW_UNLIT ?
-        PBR_Renderer::PSO_FLAG_USE_COLOR_MAP :
-        GLTF_PBR_Renderer::GetMaterialPSOFlags(Material);
+        (Material.Attribs.Workflow == GLTF::Material::PBR_WORKFLOW_UNLIT ?
+             PBR_Renderer::PSO_FLAG_USE_COLOR_MAP :
+             GLTF_PBR_Renderer::GetMaterialPSOFlags(Material)) &
+        RadientMaterialPSOFlags;
     const Uint32 ExpectedSize = GetGLTFMaterialShaderDataSize(Flags);
     ASSERT_EQ(pDefinition->GetShaderDataSize(), ExpectedSize);
 
@@ -323,7 +329,7 @@ TEST(RadientStandardMaterialTest, DefinitionsAreCached)
     EXPECT_EQ(pFirstDefinition, pSecondDefinition);
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pAssetManager->CreateMaterial(pFirstDefinition, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_EQ(pAssetManager->CreateMaterial({pFirstDefinition}, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
     ASSERT_NE(pMaterial, nullptr);
 
     RadientMaterialParameterHandle BaseColorHandle;
@@ -378,7 +384,7 @@ TEST(RadientStandardMaterialTest, MaterialsUseDefinitionTextureDefaults)
     ASSERT_NE(pDefinition, nullptr);
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pMaterialManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_EQ(pMaterialManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
     ASSERT_NE(pMaterial, nullptr);
 
     struct ExpectedTextureDefault
@@ -426,7 +432,7 @@ TEST(RadientStandardMaterialTest, MaterialsUseDefinitionTextureDefaults)
     ASSERT_NE(pDefinition, nullptr);
 
     pMaterial.Release();
-    ASSERT_EQ(pMaterialManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_EQ(pMaterialManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
     ASSERT_NE(pMaterial, nullptr);
 
     const std::array<ExpectedTextureDefault, 5> SpecularGlossinessDefaults{{
@@ -519,7 +525,7 @@ TEST(RadientStandardMaterialTest, StandardTextureParameterHelper)
     }
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pMaterialManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_EQ(pMaterialManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
     ASSERT_NE(pMaterial, nullptr);
 
     RefCntAutoPtr<IRadientMaterialWriter> pWriter;
@@ -618,6 +624,49 @@ TEST(RadientStandardMaterialTest, StandardTextureParameterHelper)
     EXPECT_EQ(pStoredTexture, pDefaultTexture);
 }
 
+TEST(RadientStandardMaterialTest, StandardTextureParametersFromC)
+{
+    const RefCntAutoPtr<IRadientTextureAsset>  pTexture = MakeTestTextureAsset("texture://c-api");
+    const RadientMaterialAssetManagerSharedPtr pManager = RadientMaterialAssetManager::Create({});
+    ASSERT_NE(pManager, nullptr);
+
+    RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
+    ASSERT_EQ(pManager->CreateStandardMaterialDefinition({}, &pDefinition), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
+    ASSERT_EQ(pManager->CreateMaterial({pDefinition}, &pMaterial), RADIENT_STATUS_OK);
+    RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+    ASSERT_EQ(pMaterial->CreateWriter(&pWriter), RADIENT_STATUS_OK);
+
+    EXPECT_EQ(RadientStandardMaterialParameters_SetBaseColorFromC(nullptr, pWriter, pTexture), RADIENT_STATUS_INVALID_ARGUMENT);
+    EXPECT_EQ(RadientStandardMaterialParameters_SetBaseColorFromC(pDefinition, nullptr, pTexture), RADIENT_STATUS_INVALID_ARGUMENT);
+    ASSERT_EQ(RadientStandardMaterialParameters_SetBaseColorFromC(pDefinition, pWriter, pTexture), RADIENT_STATUS_OK);
+    EXPECT_EQ(RadientStandardMaterialParameters_SetBaseColorFromC(pDefinition, pWriter, pTexture), RADIENT_STATUS_NO_CHANGE);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+
+    const auto FindHandle = [&](const Char* Name) {
+        RadientMaterialParameterHandle Handle;
+        EXPECT_EQ(pDefinition->FindParameter(Name, &Handle), RADIENT_STATUS_OK) << Name;
+        return Handle;
+    };
+    const RadientStandardMaterialTextureParameterNames& Names = RadientStandardMaterialBaseColorTextureParameterNames;
+    RefCntAutoPtr<IRadientTextureAsset>                 pStoredTexture;
+    ASSERT_EQ(pMaterial->GetTexture(FindHandle(Names.Texture), 0, &pStoredTexture), RADIENT_STATUS_OK);
+    EXPECT_EQ(pStoredTexture, pTexture);
+    EXPECT_EQ(GetParameter<Int32>(*pMaterial, FindHandle(Names.UVSelector)), 2);
+    EXPECT_EQ(GetParameter<RadientFloat2>(*pMaterial, FindHandle(Names.UVScale)), (RadientFloat2{2.f, 3.f}));
+    EXPECT_FLOAT_EQ(GetParameter<Float32>(*pMaterial, FindHandle(Names.UVRotation)), 0.5f);
+    EXPECT_EQ(GetParameter<RadientFloat2>(*pMaterial, FindHandle(Names.UVBias)), (RadientFloat2{0.25f, 0.75f}));
+    EXPECT_EQ(GetParameter<RADIENT_MATERIAL_TEXTURE_ADDRESS_MODE>(*pMaterial, FindHandle(Names.WrapU)), RADIENT_MATERIAL_TEXTURE_ADDRESS_MODE_CLAMP);
+    EXPECT_EQ(GetParameter<RADIENT_MATERIAL_TEXTURE_ADDRESS_MODE>(*pMaterial, FindHandle(Names.WrapV)), RADIENT_MATERIAL_TEXTURE_ADDRESS_MODE_WRAP);
+
+    ASSERT_EQ(RadientStandardMaterialParameters_SetBaseColorFromC(pDefinition, pWriter, nullptr), RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    EXPECT_EQ(GetParameter<Int32>(*pMaterial, FindHandle(Names.UVSelector)), -1);
+    pStoredTexture.Release();
+    ASSERT_EQ(pMaterial->GetTexture(FindHandle(Names.Texture), 0, &pStoredTexture), RADIENT_STATUS_OK);
+    EXPECT_EQ(pStoredTexture, pDefinition->GetParameterDesc(FindHandle(Names.Texture).Index).pDefaultTexture);
+}
+
 TEST(RadientStandardMaterialTest, TextureTransformPackingTracksScaleAndRotation)
 {
     RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = RadientAssetManagerImpl::Create({});
@@ -627,7 +676,7 @@ TEST(RadientStandardMaterialTest, TextureTransformPackingTracksScaleAndRotation)
     RefCntAutoPtr<IRadientMaterialDefinitionAsset> pDefinition;
     ASSERT_EQ(pAssetManager->CreateStandardMaterialDefinition(DefinitionCI, &pDefinition), RADIENT_STATUS_OK);
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pAssetManager->CreateMaterial(pDefinition, &pMaterial), RADIENT_STATUS_OK);
+    ASSERT_EQ(pAssetManager->CreateMaterial({pDefinition}, &pMaterial), RADIENT_STATUS_OK);
 
     RadientMaterialParameterHandle ScaleHandle;
     RadientMaterialParameterHandle RotationHandle;
@@ -680,6 +729,80 @@ TEST(RadientStandardMaterialTest, TextureTransformPackingTracksScaleAndRotation)
     EXPECT_EQ(ShaderData, UnchangedShaderData);
 }
 
+// Unsupported features remain part of the material schema, but their data and
+// texture records must not shift the supported fields in the shader layout.
+TEST(RadientStandardMaterialTest, UnsupportedFeaturesPreserveParametersWithoutChangingShaderData)
+{
+    const RadientMaterialAssetManagerSharedPtr pManager = RadientMaterialAssetManager::Create();
+    ASSERT_NE(pManager, nullptr);
+    std::array<RefCntAutoPtr<IRadientMaterialAsset>, 2> Materials;
+    std::array<std::vector<Uint8>, 2>                   PackedData;
+    std::array<Uint64, 2>                               Versions{};
+    for (Uint32 Index = 0; Index < Materials.size(); ++Index)
+    {
+        RadientStandardMaterialDefinitionCreateInfo DefinitionCI{};
+        DefinitionCI.Features = RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SPECULAR;
+        if (Index != 0)
+        {
+            DefinitionCI.Features |= RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION |
+                RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_VOLUME;
+        }
+        ASSERT_EQ(Testing::CreateStandardMaterialAsset(*pManager, DefinitionCI, &Materials[Index]), RADIENT_STATUS_OK);
+        const RadientMaterialDefinitionImpl& Definition =
+            static_cast<const RadientMaterialDefinitionImpl&>(*Materials[Index]->GetDefinition());
+        PackedData[Index].resize(Definition.GetShaderDataSize());
+        Versions[Index] = Definition.WriteShaderData(*Materials[Index], PackedData[Index].data());
+    }
+    ASSERT_FALSE(PackedData[0].empty());
+    ASSERT_EQ(PackedData[1], PackedData[0]);
+    const std::vector<Uint8> InitialData = PackedData[0];
+
+    const RadientMaterialDefinitionImpl& ExtendedDefinition =
+        static_cast<const RadientMaterialDefinitionImpl&>(*Materials[1]->GetDefinition());
+    const RadientSurfaceMaterialDefinitionDesc& ExtendedDesc =
+        static_cast<const RadientSurfaceMaterialDefinitionDesc&>(ExtendedDefinition.GetDesc());
+    EXPECT_EQ(ExtendedDesc.Features,
+              RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_SPECULAR |
+                  RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_TRANSMISSION |
+                  RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_VOLUME);
+    EXPECT_GT(ExtendedDefinition.GetParameterCount(), Materials[0]->GetDefinition()->GetParameterCount());
+    RadientMaterialParameterHandle TextureHandle;
+    ASSERT_EQ(ExtendedDefinition.FindParameter(RadientStandardMaterialTransmissionTextureName, &TextureHandle), RADIENT_STATUS_OK);
+    EXPECT_EQ(ExtendedDefinition.GetParameterDesc(TextureHandle.Index).Type, RADIENT_MATERIAL_PARAMETER_TYPE_TEXTURE);
+
+    RefCntAutoPtr<IRadientMaterialWriter> pWriter;
+    ASSERT_EQ(Materials[1]->CreateWriter(&pWriter), RADIENT_STATUS_OK);
+    ASSERT_EQ(SetMaterialParameter(*Materials[1]->GetDefinition(), *pWriter, RadientStandardMaterialTransmissionFactorName, 0.8f), RADIENT_STATUS_OK);
+    ASSERT_EQ(SetMaterialParameter(*Materials[1]->GetDefinition(), *pWriter, RadientStandardMaterialThicknessFactorName, 2.f), RADIENT_STATUS_OK);
+    ASSERT_EQ(SetMaterialParameter(*Materials[1]->GetDefinition(), *pWriter, RadientStandardMaterialTransmissionTextureUVScaleName,
+                                   RadientFloat2{2.f, 3.f}),
+              RADIENT_STATUS_OK);
+    ASSERT_EQ(pWriter->Commit(), RADIENT_STATUS_OK);
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*Materials[1], RadientStandardMaterialTransmissionFactorName), 0.8f);
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*Materials[1], RadientStandardMaterialThicknessFactorName), 2.f);
+    EXPECT_EQ(GetMaterialParameter<RadientFloat2>(*Materials[1], RadientStandardMaterialTransmissionTextureUVScaleName),
+              (RadientFloat2{2.f, 3.f}));
+    Versions[1] = ExtendedDefinition.UpdateShaderData(*Materials[1], Versions[1], PackedData[1].data());
+    EXPECT_EQ(PackedData[1], InitialData);
+
+    // Specular texture records follow the omitted transmission/thickness records
+    // in the full shader layout. Updates must still use the original parameter indices.
+    for (Uint32 Index = 0; Index < Materials.size(); ++Index)
+    {
+        IRadientMaterialDefinitionAsset&      Definition = *Materials[Index]->GetDefinition();
+        RefCntAutoPtr<IRadientMaterialWriter> pSupportedWriter;
+        ASSERT_EQ(Materials[Index]->CreateWriter(&pSupportedWriter), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pSupportedWriter, RadientStandardMaterialSpecularWeightName, 0.25f), RADIENT_STATUS_OK);
+        ASSERT_EQ(SetMaterialParameter(Definition, *pSupportedWriter, RadientStandardMaterialSpecularTextureUVScaleName,
+                                       RadientFloat2{0.5f, 0.75f}),
+                  RADIENT_STATUS_OK);
+        ASSERT_EQ(pSupportedWriter->Commit(), RADIENT_STATUS_OK);
+        Versions[Index] = static_cast<const RadientMaterialDefinitionImpl&>(Definition).UpdateShaderData(*Materials[Index], Versions[Index], PackedData[Index].data());
+    }
+    EXPECT_NE(PackedData[0], InitialData);
+    EXPECT_EQ(PackedData[1], PackedData[0]);
+}
+
 TEST(RadientStandardMaterialTest, ExtendedPBRShaderDataMatchesGLTFPacking)
 {
     RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = RadientAssetManagerImpl::Create({});
@@ -693,6 +816,7 @@ TEST(RadientStandardMaterialTest, ExtendedPBRShaderDataMatchesGLTFPacking)
     ExpectShaderDataMatchesGLTF(Material, *pMaterial);
 }
 
+// A custom IOR must be packed in the base material without any optional features.
 TEST(RadientStandardMaterialTest, DefaultPBRShaderDataMatchesGLTFPacking)
 {
     RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = RadientAssetManagerImpl::Create({});
@@ -704,6 +828,7 @@ TEST(RadientStandardMaterialTest, DefaultPBRShaderDataMatchesGLTFPacking)
     Material.Attribs.AlphaMode       = GLTF::Material::ALPHA_MODE_MASK;
     Material.Attribs.AlphaCutoff     = 0.35f;
     Material.Attribs.MetallicFactor  = 0.45f;
+    Material.Attribs.IOR             = 1.75f;
     Material.Attribs.RoughnessFactor = 0.55f;
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial =
@@ -789,6 +914,7 @@ TEST(RadientStandardMaterialTest, DefinitionUsesPublishedParameterSchema)
         {RadientStandardMaterialBaseColorFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT4},
         {RadientStandardMaterialMetallicFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialRoughnessFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
+        {RadientStandardMaterialIORName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialEmissiveFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT3},
         {RadientStandardMaterialNormalScaleName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialOcclusionStrengthName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
@@ -806,7 +932,6 @@ TEST(RadientStandardMaterialTest, DefinitionUsesPublishedParameterSchema)
         {RadientStandardMaterialIridescenceThicknessMinimumName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialIridescenceThicknessMaximumName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialTransmissionFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
-        {RadientStandardMaterialIORName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialThicknessFactorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
         {RadientStandardMaterialAttenuationColorName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT3},
         {RadientStandardMaterialAttenuationDistanceName, RADIENT_MATERIAL_PARAMETER_TYPE_FLOAT},
@@ -891,7 +1016,7 @@ TEST(RadientStandardMaterialTest, DefinitionUsesPublishedParameterSchema)
     }
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    ASSERT_EQ(pAssetManager->CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_EQ(pAssetManager->CreateMaterial({pDefinition}, pMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
     ASSERT_NE(pMaterial, nullptr);
 
     const RadientFloat2 ExpectedUVScale{1.f, 1.f};
@@ -942,6 +1067,7 @@ TEST(RadientStandardMaterialTest, MinimalSchemasAreExact)
         RadientStandardMaterialBaseColorFactorName,
         RadientStandardMaterialMetallicFactorName,
         RadientStandardMaterialRoughnessFactorName,
+        RadientStandardMaterialIORName,
         RadientStandardMaterialEmissiveFactorName,
         RadientStandardMaterialNormalScaleName,
         RadientStandardMaterialOcclusionStrengthName,
@@ -1084,6 +1210,11 @@ TEST(RadientStandardMaterialTest, MinimalSchemasAreExact)
     EXPECT_EQ(pDefinition->GetDesc().Reference.Version, RadientStandardMaterialSchemaVersion);
     ExpectParameters(*pDefinition, MetallicRoughnessParameters);
 
+    RefCntAutoPtr<IRadientMaterialAsset> pMetallicRoughnessMaterial;
+    ASSERT_EQ(pAssetManager->CreateMaterial({pDefinition}, pMetallicRoughnessMaterial.GetAddressOfEmpty()), RADIENT_STATUS_OK);
+    ASSERT_NE(pMetallicRoughnessMaterial, nullptr);
+    EXPECT_FLOAT_EQ(GetMaterialParameter<Float32>(*pMetallicRoughnessMaterial, RadientStandardMaterialIORName), 1.5f);
+
     RadientMaterialParameterHandle Handle;
 
     DefinitionCI.ShadingModel = RADIENT_SURFACE_SHADING_MODEL_SPECULAR_GLOSSINESS;
@@ -1112,7 +1243,7 @@ TEST(RadientStandardMaterialTest, MinimalSchemasAreExact)
     EXPECT_EQ(pDefinition->FindParameter(RadientStandardMaterialMetallicRoughnessTextureName, &Handle), RADIENT_STATUS_NOT_FOUND);
 
     RefCntAutoPtr<IRadientMaterialAsset> pSpecularGlossinessMaterial;
-    ASSERT_EQ(pAssetManager->CreateMaterial(pDefinition, pSpecularGlossinessMaterial.GetAddressOfEmpty()),
+    ASSERT_EQ(pAssetManager->CreateMaterial({pDefinition}, pSpecularGlossinessMaterial.GetAddressOfEmpty()),
               RADIENT_STATUS_OK);
     ASSERT_NE(pSpecularGlossinessMaterial, nullptr);
 

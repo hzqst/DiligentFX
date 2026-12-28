@@ -212,7 +212,8 @@ struct RadientMatrix4x4
 typedef struct RadientMatrix4x4 RadientMatrix4x4;
 
 
-/// Axis-aligned bounds.
+/// Axis-aligned bounds. Both endpoints must be finite, with Min <= Max on each
+/// axis. Equal endpoints on any axis are valid, including a box enclosing a point.
 struct RadientBounds
 {
     RadientFloat3 Min DEFAULT_INITIALIZER({});
@@ -254,6 +255,25 @@ struct RadientExtent2D
 #endif
 };
 typedef struct RadientExtent2D RadientExtent2D;
+
+
+/// Rectangle in pixels with the origin at the top left.
+/// The right and bottom edges are exclusive.
+struct RadientRect
+{
+    /// Horizontal offset of the left edge in pixels, increasing to the right.
+    Uint32 X DEFAULT_INITIALIZER(0);
+
+    /// Vertical offset of the top edge in pixels, increasing downward.
+    Uint32 Y DEFAULT_INITIALIZER(0);
+
+    /// Width of the rectangle in pixels.
+    Uint32 Width DEFAULT_INITIALIZER(0);
+
+    /// Height of the rectangle in pixels.
+    Uint32 Height DEFAULT_INITIALIZER(0);
+};
+typedef struct RadientRect RadientRect;
 
 
 #include "../../../DiligentCore/Primitives/interface/DefineGlobalFuncHelperMacros.h"

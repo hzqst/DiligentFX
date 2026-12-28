@@ -47,20 +47,24 @@ using SampledColors = std::array<std::array<Uint8, 4>, 4>;
 
 struct QuadSetup
 {
-    RadientFloat4                 Color             = DefaultQuadColor;
-    RadientFloat2                 UVBias            = {0.25f, 0.5f};
-    RadientFloat2                 UVScale           = {0.f, 0.f};
-    Uint32                        TexCoordSet       = 0;
-    RADIENT_MATERIAL_SURFACE_MODE SurfaceMode       = RADIENT_MATERIAL_SURFACE_MODE_MASKED;
-    Float32                       AlphaCutoff       = 0.25f;
-    Bool                          DoubleSided       = True;
-    bool                          BackFacing        = false;
-    bool                          UseVertexColor    = false;
-    RadientFloat4                 VertexColor       = {1.f, 1.f, 1.f, 1.f};
-    RADIENT_INDEX_TYPE            IndexType         = RADIENT_INDEX_TYPE_UINT16;
-    Uint32                        FirstElement      = 0;
-    Uint32                        VertexPrefixCount = 0;
-    bool                          UseMorphTarget    = false;
+    RADIENT_SURFACE_SHADING_MODEL          ShadingModel      = RADIENT_SURFACE_SHADING_MODEL_UNLIT;
+    RADIENT_SURFACE_MATERIAL_FEATURE_FLAGS Features          = RADIENT_SURFACE_MATERIAL_FEATURE_FLAG_NONE;
+    RadientFloat4                          Color             = DefaultQuadColor;
+    RadientFloat2                          UVBias            = {0.25f, 0.5f};
+    RadientFloat2                          UVScale           = {0.f, 0.f};
+    Uint32                                 TexCoordSet       = 0;
+    RADIENT_MATERIAL_SURFACE_MODE          SurfaceMode       = RADIENT_MATERIAL_SURFACE_MODE_MASKED;
+    Float32                                AlphaCutoff       = 0.25f;
+    Float32                                Depth             = 0.f;
+    Bool                                   DoubleSided       = True;
+    bool                                   BackFacing        = false;
+    bool                                   UseVertexColor    = false;
+    RadientFloat4                          VertexColor       = {1.f, 1.f, 1.f, 1.f};
+    RADIENT_INDEX_TYPE                     IndexType         = RADIENT_INDEX_TYPE_UINT16;
+    Uint32                                 FirstElement      = 0;
+    Uint32                                 VertexPrefixCount = 0;
+    bool                                   UseMorphTarget    = false;
+    bool                                   SplitPrimitives   = false;
 };
 
 using QuadSetups = std::array<QuadSetup, 4>;
@@ -75,7 +79,7 @@ public:
     void           Initialize(const QuadSetups& Setups = {}, Bool EnableAsyncPipelineCompilation = False);
     void           RenderUntilReady(IRadientMaterialAsset* pEditedMaterial = nullptr);
     RADIENT_STATUS RenderFrame();
-    void           ReadColors(SampledColors& Colors, Uint32 PixelOffsetX = 0);
+    void           ReadColors(SampledColors& Colors, Int32 PixelOffsetX = 0);
 
     Uint32                                              IndexBufferSize     = 4096;
     Uint64                                              MaxIndexBufferSize  = RadientResourceManagerCreateInfo{}.MaxIndexBufferSize;
@@ -92,6 +96,7 @@ public:
     RefCntAutoPtr<IRadientTextureAsset>                 pTexture;
     std::array<RefCntAutoPtr<IRadientMaterialAsset>, 4> Materials;
     std::array<RefCntAutoPtr<IRadientMeshAsset>, 4>     Meshes;
+    std::array<RadientEntityID, 4>                      Entities{};
     RefCntAutoPtr<ITexture>                             pOutput;
     RefCntAutoPtr<ITexture>                             pReadback;
     RefCntAutoPtr<IRadientRenderTarget>                 pTarget;

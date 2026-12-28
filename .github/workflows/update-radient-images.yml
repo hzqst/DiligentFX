@@ -1,0 +1,78 @@
+name: Update Radient golden images
+run-name: ${{ inputs.dry_run && 'Preview' || 'Update' }} Radient images for FX ${{ inputs.source || github.ref_name }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source:
+        description: 'FX source (blank for selected branch tip, commit SHA, or #123 for a pull request)'
+        type: string
+        required: false
+      windows:
+        description: Windows x64 (D3D11, D3D12, WebGPU)
+        type: choice
+        default: Release
+        options: [Release, Debug, Skip]
+      linux:
+        description: Linux Clang (Vulkan)
+        type: choice
+        default: Release
+        options: [Release, Debug, Skip]
+      browser:
+        description: Chrome (WebGPU)
+        type: choice
+        default: Release
+        options: [Release, Debug, Skip]
+      mode:
+        description: Update failed comparisons or all RGB differences
+        type: choice
+        default: failed
+        options:
+          - failed
+          - all
+      dry_run:
+        description: Dry run (preview changes without publishing to the radient branch)
+        type: boolean
+        default: true
+
+permissions:
+  actions: read
+  contents: read
+  pull-requests: read
+
+jobs:
+  prepare:
+    runs-on: ubuntu-26.04
+    outputs:
+      artifact-id: ${{ steps.prepare.outputs.artifact-id }}
+      base-sha: ${{ steps.prepare.outputs.base-sha }}
+    steps:
+    - name: Prepare Radient golden images
+      id: prepare
+      uses: DiligentGraphics/github-action/prepare-golden-images@v43
+      with:
+        project: Radient
+        source: ${{ inputs.source }}
+        windows: ${{ inputs.windows }}
+        linux: ${{ inputs.linux }}
+        browser: ${{ inputs.browser }}
+        mode: ${{ inputs.mode }}
+        dry-run: ${{ inputs.dry_run }}
+        test-data-branch: radient
+
+  publish:
+    needs: prepare
+    if: ${{ !inputs.dry_run && needs.prepare.outputs.artifact-id != '' }}
+    environment: golden-images
+    runs-on: ubuntu-26.04
+    permissions:
+      contents: read
+    steps:
+    - name: Publish Radient golden images
+      uses: DiligentGraphics/github-action/publish-golden-images@v43
+      with:
+        project: Radient
+        test-data-branch: radient
+        artifact-id: ${{ needs.prepare.outputs.artifact-id }}
+        base-sha: ${{ needs.prepare.outputs.base-sha }}
+        token: ${{ secrets.UPDATE_GOLDEN_IMAGES_TOKEN }}

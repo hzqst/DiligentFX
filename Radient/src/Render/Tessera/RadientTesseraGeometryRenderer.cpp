@@ -27,16 +27,21 @@
 #include "Render/Tessera/RadientTesseraGeometryRenderer.hpp"
 #include "Render/Tessera/RadientTesseraSkinData.hpp"
 
+#include "RadientRenderer.h"
+#include "Render/RadientPostFXParameters.hpp"
 #include "Render/RadientVertexAttributes.hpp"
+#include "Render/RadientMaterialFeatures.hpp"
 #include "Assets/RadientTextureAssetManager.hpp"
 #include "Math/RadientMath.hpp"
 #include "PostProcess/TemporalAntiAliasing/interface/TemporalAntiAliasing.hpp"
 
+#include "GraphicsAccessories.hpp"
 #include "GraphicsUtilities.h"
 #include "MapHelper.hpp"
 
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <sstream>
 
 namespace Diligent
@@ -143,64 +148,110 @@ void WriteCameraShaderAttribs(IRenderDevice*                   pDevice,
     CameraAttribs.f2Jitter        = CameraState.Jitter;
 }
 
-PBR_Renderer::CreateInfo::PSMainSourceInfo GetTesseraPBRPSMainSource(PBR_Renderer::PSO_FLAGS)
+PBR_Renderer::CreateInfo::PSMainSourceInfo GetTesseraPBRPSMainSource(PBR_Renderer::PSO_FLAGS Flags)
 {
-    static_assert(RadientFrameRenderTargets::GBUFFER_TARGET_COUNT == 6,
-                  "Update the Tessera PBR pixel shader outputs when the G-buffer layout changes");
-
     PBR_Renderer::CreateInfo::PSMainSourceInfo Source;
-    std::stringstream                          Output;
-    Output << "struct PSOutput\n"
-           << "{\n"
-           << "    float4 Color      : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_SCENE_COLOR << ";\n"
-           << "    float4 MotionVec  : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_MOTION_VECTOR << ";\n"
-           << "    float4 Normal     : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_NORMAL << ";\n"
-           << "    float4 BaseColor  : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_BASE_COLOR << ";\n"
-           << "    float4 Material   : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_MATERIAL << ";\n"
-           << "    float4 IBL        : SV_Target" << RadientFrameRenderTargets::GBUFFER_TARGET_IBL << ";\n"
-           << "};\n";
-    Source.OutputStruct = Output.str();
+    if ((Flags & RadientTesseraGeometryRenderer::AllOutputFlags) == 0)
+    {
+        Source.OutputStruct = "#define PSOutput void\n";
+        Source.Footer       = "    return;\n";
+        return Source;
+    }
 
-    Source.Footer = R"(
-    PSOutput PSOut;
+    std::stringstream Declarations;
+    std::stringstream Footer;
+    using Targets = RadientFrameRenderTargets;
 
-    float3 Normal       = float3(0.0, 0.0, 0.0);
-    float2 MaterialData = float2(0.0, 0.0);
-    float3 IBL          = float3(0.0, 0.0, 0.0);
+    const bool WriteSSRResponse = (Flags & RadientTesseraGeometryRenderer::GetOutputFlag(Targets::GBUFFER_TARGET_SSR_RESPONSE)) != 0;
+    if (WriteSSRResponse && (Flags & (PBR_Renderer::PSO_FLAG_USE_IBL | PBR_Renderer::PSO_FLAG_UNSHADED)) == 0)
+    {
+        // Without an environment map, ApplyIBL doesn't run but SSR still needs the material response.
+        Declarations << "Texture2D g_PreintegratedGGX;\n";
+        Footer << R"(
+    if (BasicAttribs.Workflow != PBR_WORKFLOW_UNLIT)
+    {
+        IBLSamplingInfo BaseIBL = GetIBLSamplingInfo(
+            Shading.BaseLayer.Srf, g_PreintegratedGGX, g_LinearClampSampler, Shading.BaseLayer.Normal, Shading.View);
+        SrfLighting.Base.SpecularIBLResponse = GetIBLSingleScattering(Shading.BaseLayer.Srf, BaseIBL);
+#if ENABLE_SHEEN
+        // AccumulateLighting updates its local copy of Shading and may skip the lookup entirely.
+        Shading.Sheen.DirectionalAlbedoV = SamplePreintegratedSheenBRDF(
+            g_PreintegratedSheen, g_PreintegratedSheen_sampler, Shading.BaseLayer.NdotV, Shading.Sheen.Roughness);
+        SrfLighting.Base.SpecularIBLResponse *= GetSheenAlbedoScaling(Shading.Sheen);
+#endif
+#if ENABLE_CLEAR_COAT
+        IBLSamplingInfo CoatIBL = GetClearcoatIBLSamplingInfo(
+            Shading.Clearcoat.Srf, g_PreintegratedGGX, g_LinearClampSampler, Shading.Clearcoat.Normal, Shading.View);
+        SrfLighting.Clearcoat.SpecularIBLResponse = GetIBLSingleScattering(Shading.Clearcoat.Srf, CoatIBL);
+#else
+        Resolved.SpecularIBLResponse = GetSpecularIBLResponse(Shading, SrfLighting, Resolved.ClearcoatAttenuation);
+#endif
+    }
+)";
+    }
+
+    Declarations << "struct PSOutput\n{\n";
+    Footer << R"(
+    float2 PackedNormal = float2(0.0, 0.0);
+    float  Roughness    = 1.0;
+    float3 SSRResponse  = float3(0.0, 0.0, 0.0);
+    float3 SpecularIBL  = float3(0.0, 0.0, 0.0);
 
 #if UNSHADED
     float4 OutColor     = g_Frame.Renderer.UnshadedColor + g_Frame.Renderer.HighlightColor;
-    float4 BaseColor    = float4(0.0, 0.0, 0.0, 0.0);
     float2 MotionVector = float2(0.0, 0.0);
 #else
-    Normal       = Shading.BaseLayer.Normal.xyz;
-    MaterialData = float2(Shading.BaseLayer.Srf.PerceptualRoughness, Shading.BaseLayer.Metallic);
-    IBL          = GetBaseLayerSpecularIBL(Shading, SrfLighting);
-
+    float3 Normal = Shading.BaseLayer.Normal;
+    Roughness     = Shading.BaseLayer.Srf.PerceptualRoughness;
 #   if ENABLE_CLEAR_COAT
-    {
-        Normal       = normalize(lerp(Normal, Shading.Clearcoat.Normal, Shading.Clearcoat.Factor));
-        MaterialData = lerp(MaterialData,
-                            float2(Shading.Clearcoat.Srf.PerceptualRoughness, 0.0),
-                            Shading.Clearcoat.Factor);
-        BaseColor.rgb = lerp(BaseColor.rgb, float3(1.0, 1.0, 1.0), Shading.Clearcoat.Factor);
-        IBL = lerp(IBL, GetClearcoatIBL(Shading, SrfLighting), Shading.Clearcoat.Factor);
-    }
+    // Octahedral projection only needs the direction of the blended normal.
+    Normal = lerp(Normal, Shading.Clearcoat.Normal, Shading.Clearcoat.Factor);
+
+    // Keep the base reflection unless only the clearcoat is smooth enough for SSR.
+    float RoughnessCutoff = g_Frame.Camera.f4ExtraData[0].x;
+    float CoatRoughness   = Shading.Clearcoat.Srf.PerceptualRoughness;
+    float CoatWeight      = CoatRoughness <= RoughnessCutoff ? Shading.Clearcoat.Factor : 0.0;
+    bool  UseBase         = CoatWeight == 0.0 || Roughness <= RoughnessCutoff;
+    float BaseWeight      = UseBase ? Resolved.ClearcoatAttenuation : 0.0;
+    Roughness = UseBase ? lerp(Roughness, CoatRoughness, CoatWeight) : CoatRoughness;
+
+    SSRResponse = (SrfLighting.Base.SpecularIBLResponse * BaseWeight +
+                   SrfLighting.Clearcoat.SpecularIBLResponse * CoatWeight) * Shading.Occlusion;
+    SpecularIBL = (SrfLighting.Base.SpecularIBL * BaseWeight +
+                   SrfLighting.Clearcoat.SpecularIBL * CoatWeight) * Shading.IBLScale * Shading.Occlusion;
+#   else
+    SSRResponse = Resolved.SpecularIBLResponse;
+    SpecularIBL = Resolved.SpecularIBL;
 #   endif
-
-    MaterialData  *= Transmittance;
-    IBL           *= Transmittance;
-    BaseColor.rgb *= Transmittance;
+    PackedNormal = EncodeOctahedralNormal(Normal);
 #endif
+    // Match the CPU cutoff even on GPUs that round UNORM8 ties differently.
+    Roughness = round(Roughness * 255.0) * (1.0 / 255.0);
 
-    PSOut.Color     = OutColor;
-    PSOut.MotionVec = float4(MotionVector, 0.0, 1.0);
-    PSOut.Normal    = float4(Normal, 1.0);
-    PSOut.BaseColor = float4(BaseColor.rgb * BaseColor.a, BaseColor.a);
-    PSOut.Material  = float4(MaterialData * BaseColor.a, 0.0, BaseColor.a);
-    PSOut.IBL       = float4(IBL * BaseColor.a, BaseColor.a);
-    return PSOut;
+    // Remove the environment reflection before quantizing either contribution.
+    float3 RemainingLighting = max(OutColor.rgb - SpecularIBL, 0.0);
+
+    PSOutput PSOut;
 )";
+
+    const auto AddOutput = [&](RadientFrameRenderTargets::GBufferTarget Target, const char* Name, const char* Value) {
+        if ((Flags & RadientTesseraGeometryRenderer::GetOutputFlag(Target)) != 0)
+        {
+            Declarations << "    float4 " << Name << " : SV_Target" << Target << ";\n";
+            Footer << "    PSOut." << Name << " = " << Value << ";\n";
+        }
+    };
+    AddOutput(Targets::GBUFFER_TARGET_SCENE_COLOR, "Color", "OutColor");
+    AddOutput(Targets::GBUFFER_TARGET_MOTION_VECTOR, "MotionVec", "float4(MotionVector, 0.0, 1.0)");
+    AddOutput(Targets::GBUFFER_TARGET_NORMAL, "Normal", "float4(PackedNormal, 0.0, 1.0)");
+    // Give weak responses more precision in UNORM8 to avoid banding in bright reflections.
+    AddOutput(Targets::GBUFFER_TARGET_SSR_RESPONSE, "SSRResponse", "float4(sqrt(saturate(SSRResponse)), Roughness)");
+    AddOutput(Targets::GBUFFER_TARGET_REMAINING_LIGHTING, "RemainingLighting", "float4(RemainingLighting, 1.0)");
+
+    Declarations << "};\n";
+    Footer << "    return PSOut;\n";
+    Source.OutputStruct = Declarations.str();
+    Source.Footer       = Footer.str();
     return Source;
 }
 
@@ -238,6 +289,7 @@ float3 GetLightDirection(const RadientMatrix4x4& WorldMatrix)
 }
 
 void WritePBRLightShaderAttribs(const RadientLightComponent& Light,
+                                const float3&                Intensity,
                                 const float3*                Position,
                                 const float3*                Direction,
                                 HLSL::PBRLightAttribs&       ShaderAttribs)
@@ -260,10 +312,9 @@ void WritePBRLightShaderAttribs(const RadientLightComponent& Light,
 
     ShaderAttribs.ShadowMapIndex = -1;
 
-    const float Intensity    = Light.Intensity * std::exp2(Light.Exposure);
-    ShaderAttribs.IntensityR = Light.Color.x * Intensity;
-    ShaderAttribs.IntensityG = Light.Color.y * Intensity;
-    ShaderAttribs.IntensityB = Light.Color.z * Intensity;
+    ShaderAttribs.IntensityR = Intensity.r;
+    ShaderAttribs.IntensityG = Intensity.g;
+    ShaderAttribs.IntensityB = Intensity.b;
 
     const float Range    = Light.Range * RadientDefaultSceneScale;
     const float Range2   = Range * Range;
@@ -303,6 +354,14 @@ void WriteSceneLights(PBR_Renderer&                 Renderer,
             return;
 
         const RadientLightComponent& Light = *LightItem.pLight;
+        // Skip zero inputs before exp2, which can overflow and turn 0 * infinity into NaN.
+        if (Light.Intensity == 0.f || Light.Color == RadientFloat3{})
+            return;
+
+        // Exposure or color scaling can also underflow to zero.
+        const float3 Intensity = GetLightingScale(Light.Color, Light.Intensity, Light.Exposure);
+        if (Intensity == float3{})
+            return;
 
         const float3 Position  = GetLightPosition(*LightItem.pWorldMatrix);
         const float3 Direction = GetLightDirection(*LightItem.pWorldMatrix);
@@ -314,6 +373,7 @@ void WriteSceneLights(PBR_Renderer&                 Renderer,
             Light.Type == RADIENT_LIGHT_TYPE_SPOT;
 
         WritePBRLightShaderAttribs(Light,
+                                   Intensity,
                                    HasPosition ? &Position : nullptr,
                                    HasDirection ? &Direction : nullptr,
                                    Lights[LightCount]);
@@ -382,12 +442,14 @@ RadientTesseraGeometryRenderer::RadientTesseraGeometryRenderer(
     Uint32                                MaterialTextureSlotCount,
     const RadientMaterialDefaultTextures& DefaultTextures,
     Uint32                                MultiDrawBatchSize,
-    Uint32                                MaxActiveMorphTargetCount) :
+    Uint32                                MaxActiveMorphTargetCount,
+    Uint32                                OITLayerCount) :
     m_JointBuffer{GetTesseraJointBufferCreateInfo()},
     m_DefaultMaterialTextures{DefaultTextures},
     m_MaterialTextureSlotCount{MaterialTextureSlotCount != 0 ? MaterialTextureSlotCount : 8},
     m_MultiDrawBatchSize{MultiDrawBatchSize != 0 ? MultiDrawBatchSize : 16},
-    m_MaxActiveMorphTargetCount{MaxActiveMorphTargetCount}
+    m_MaxActiveMorphTargetCount{MaxActiveMorphTargetCount},
+    m_OITLayerCount{OITLayerCount}
 {}
 
 void RadientTesseraGeometryRenderer::PrepareDefaultMaterialTextureBindings()
@@ -422,7 +484,7 @@ void RadientTesseraGeometryRenderer::CreateMaterialCache(IRenderDevice* pDevice)
 
     RadientTesseraMaterialCache::CreateInfo CacheCI;
     CacheCI.MaterialTextureSlotCount      = Settings.MaterialTexturesArraySize;
-    CacheCI.EnabledMaterialPSOFlags       = PBR_Renderer::GetEnabledPSOFlags(Settings);
+    CacheCI.EnabledMaterialPSOFlags       = RadientMaterialPSOFlags;
     CacheCI.DefaultTextures               = m_DefaultMaterialTextureBindings;
     CacheCI.ConstantBufferOffsetAlignment = pDevice->GetAdapterInfo().Buffer.ConstantBufferOffsetAlignment;
     CacheCI.MaxMaterialAttribsSize        = m_pRenderer->GetPBRMaterialAttribsSize(PBR_Renderer::PSO_FLAG_ALL);
@@ -459,7 +521,8 @@ RADIENT_STATUS RadientTesseraGeometryRenderer::PrepareMaterialSRBs(IRenderDevice
 
             if (pTextureSRV->GetDesc().TextureDim != RESOURCE_DIM_TEX_2D_ARRAY)
             {
-                UNEXPECTED("Material texture SRV is not a 2D array");
+                LOG_ERROR_MESSAGE("Material texture SRV must be a 2D array; received ",
+                                  GetResourceDimString(pTextureSRV->GetDesc().TextureDim));
                 return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_INVALID_OPERATION, nullptr};
             }
             return RadientMaterialTextureSRVResolveResult{RADIENT_STATUS_OK, pTextureSRV};
@@ -557,6 +620,7 @@ RADIENT_STATUS RadientTesseraGeometryRenderer::BeginView(IRenderDevice*         
         const Uint32 PreviousFrameIndex = pPreviousCamera != &CurrentCamera ? FrameIndex - 1u : FrameIndex;
         WriteCameraShaderAttribs(pDevice, CurrentCamera, Targets.GetUseReverseDepth(), FrameIndex, pFrameAttribs->Camera);
         WriteCameraShaderAttribs(pDevice, *pPreviousCamera, Targets.GetUseReverseDepth(), PreviousFrameIndex, pFrameAttribs->PrevCamera);
+        pFrameAttribs->Camera.f4ExtraData[0].x = RadientPostFX::GetSSRRoughnessCutoff(FrameAttribs.SSRRoughnessThreshold);
         FrameHistory.SetCurrentCamera(CurrentCamera);
         WriteSceneLights(*m_pRenderer,
                          LightList,
@@ -597,16 +661,22 @@ RADIENT_STATUS RadientTesseraGeometryRenderer::CreateRenderer(IRenderDevice* pDe
     }
 
     PBR_Renderer::CreateInfo RendererCI;
-    RendererCI.EnableIBL         = true;
-    RendererCI.EnableAO          = true;
-    RendererCI.EnableEmissive    = true;
-    RendererCI.EnableClearCoat   = true;
-    RendererCI.EnableSheen       = true;
-    RendererCI.EnableSpecular    = true;
-    RendererCI.EnableAnisotropy  = true;
-    RendererCI.EnableIridescence = true;
-    RendererCI.EnableShadows     = false;
-    RendererCI.MaxLightCount     = RadientMaxLightCount;
+    RendererCI.OITLayerCount      = m_OITLayerCount;
+    RendererCI.EnableIBL          = true;
+    RendererCI.EnableAO           = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_USE_AO_MAP) != 0;
+    RendererCI.EnableEmissive     = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_USE_EMISSIVE_MAP) != 0;
+    RendererCI.EnableClearCoat    = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_CLEAR_COAT) != 0;
+    RendererCI.EnableSheen        = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_SHEEN) != 0;
+    RendererCI.EnableSpecular     = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_SPECULAR) != 0;
+    RendererCI.EnableAnisotropy   = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_ANISOTROPY) != 0;
+    RendererCI.EnableIridescence  = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_IRIDESCENCE) != 0;
+    RendererCI.EnableTransmission = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_TRANSMISSION) != 0;
+    RendererCI.EnableVolume       = (RadientMaterialPSOFlags & PBR_Renderer::PSO_FLAG_ENABLE_VOLUME) != 0;
+    RendererCI.EnableShadows      = false;
+    RendererCI.MaxLightCount      = RadientMaxLightCount;
+    static_assert(RADIENT_MAX_ACTIVE_MORPH_TARGET_COUNT == PBR_Renderer::MaxSupportedActiveMorphTargetCount,
+                  "Radient and PBR active morph target limits must match");
+
     // Structured-buffer shaders only use MaxJointCount as the switch that
     // enables skinning resources. Tessera manages the actual capacity through
     // its resizable renderer-wide joint buffer.
@@ -615,6 +685,10 @@ RADIENT_STATUS RadientTesseraGeometryRenderer::CreateRenderer(IRenderDevice* pDe
     RendererCI.JointsBufferMode          = PBR_Renderer::JOINTS_BUFFER_MODE_STRUCTURED;
     RendererCI.CreateDefaultJointsBuffer = false;
     RendererCI.CreateDefaultTextures     = false;
+    RendererCI.PackVertexNormals         = RadientPackVertexNormals;
+    RendererCI.PackVertexColors          = RadientPackVertexColors;
+    RendererCI.PackVertexTangents        = RadientPackVertexTangents;
+    RendererCI.PackVertexSkinningData    = RadientPackVertexSkinningData;
     RendererCI.PackMatrixRowMajor        = true;
     RendererCI.ShaderTexturesArrayMode   = PBR_Renderer::SHADER_TEXTURE_ARRAY_MODE_STATIC;
     RendererCI.MaterialTexturesArraySize = m_MaterialTextureSlotCount;
@@ -646,7 +720,21 @@ RADIENT_STATUS RadientTesseraGeometryRenderer::CreateRenderer(IRenderDevice* pDe
         return RADIENT_STATUS_FAILED;
     RendererCI.pPrimitiveAttribsCB = pPrimitiveAttribsCB;
 
-    m_pRenderer                     = std::make_unique<RadientPBRRenderer>(pDevice, nullptr, pContext, RendererCI);
+    try
+    {
+        m_pRenderer = std::make_unique<RadientPBRRenderer>(pDevice, nullptr, pContext, RendererCI);
+    }
+    catch (const std::exception& Error)
+    {
+        LOG_ERROR_MESSAGE("Failed to initialize Radient PBR renderer: ", Error.what());
+        return RADIENT_STATUS_FAILED;
+    }
+    catch (...)
+    {
+        LOG_ERROR_MESSAGE("Failed to initialize Radient PBR renderer");
+        return RADIENT_STATUS_FAILED;
+    }
+
     const Uint32 PrimitiveArraySize = std::max(RendererCI.PrimitiveArraySize, 1u);
     const Uint64 PrimitiveAttribsRange =
         Uint64{m_pRenderer->GetPBRPrimitiveAttribsSize(PBR_Renderer::PSO_FLAG_ALL)} * PrimitiveArraySize;

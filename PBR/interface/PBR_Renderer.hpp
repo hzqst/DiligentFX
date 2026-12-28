@@ -26,6 +26,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <unordered_map>
 #include <unordered_set>
 #include <functional>
@@ -141,6 +142,10 @@ public:
         VERTEX_POS_PACK_MODE_64_BIT,
     };
 
+    /// Maximum supported number of morph targets blended by one draw.
+    /// This limits the active palette, not the number of targets stored in a mesh.
+    static constexpr Uint32 MaxSupportedActiveMorphTargetCount = 64;
+
     static constexpr Uint32 InvalidMorphTargetDataOffset = ~Uint32{0};
 
     /// One morph target selected for the active target palette.
@@ -208,8 +213,9 @@ public:
         /// A pipeline state can use iridescence only if this flag is set to true.
         bool EnableIridescence = false;
 
-        /// Whether to enable transmission.
-        /// A pipeline state can use transmission only if this flag is set to true.
+        /// Enables screen-space transmission. Bind the opaque scene color to
+        /// g_TransmissionBuffer and set Renderer.TransmissionBufferLastMip to
+        /// the last mip generated for the frame (0 for the base level only).
         bool EnableTransmission = false;
 
         /// Whether to enable volume.
@@ -260,11 +266,19 @@ public:
         /// Whether to use skin pre-transform before applying joint transformations.
         bool UseSkinPreTransform = false;
 
-        /// Whether vertex normals are packed into a single 32-bit uint, see PackVertexNormal().
+        /// Whether vertex normals use octahedral encoding in two normalized Int16 components.
+        /// See GLTF::VertexDataConverter::WriteOctahedralNormals().
         bool PackVertexNormals = false;
 
-        /// Whether vertex colors are packed into a single 32-bit uint.
+        /// Whether vertex colors use four normalized Uint8 components.
         bool PackVertexColors = false;
+
+        /// Whether vertex tangents use four normalized Int16 components, including handedness.
+        bool PackVertexTangents = false;
+
+        /// Whether joint indices and weights use four Uint16 components each.
+        /// Indices are unnormalized and weights are normalized.
+        bool PackVertexSkinningData = false;
 
         /// Vertex position packing mode, see VERTEX_POS_PACK_MODE.
         VERTEX_POS_PACK_MODE VertexPosPackMode = VERTEX_POS_PACK_MODE_NONE;
@@ -345,6 +359,8 @@ public:
         ///
         /// The value determines the size of the per-primitive morph palette
         /// and bounds vertex shader work. Set to zero to disable morph targets.
+        /// Values above MaxSupportedActiveMorphTargetCount are rejected during
+        /// renderer construction.
         Uint32 MaxActiveMorphTargetCount = 4;
 
         /// Joints buffer mode.
@@ -366,9 +382,14 @@ public:
         ///                     float4 Joint0  : ATTRIB4; // If PSO_FLAG_USE_JOINTS is set
         ///                     float4 Weight0 : ATTRIB5; // If PSO_FLAG_USE_JOINTS is set
         ///                     float4 Color   : ATTRIB6; // If PSO_FLAG_USE_VERTEX_COLORS is set
-        ///                     float3 Tangent : ATTRIB7; // If PSO_FLAG_USE_VERTEX_TANGENTS is set
+        ///                     float4 Tangent : ATTRIB7; // If PSO_FLAG_USE_VERTEX_TANGENTS is set
         ///                     uint VertexID  : SV_VertexID; // If PSO_FLAG_USE_MORPH_TARGETS is set
         ///                 };
+        ///
+        ///             Packed normals use float2. Packed joint indices use uint4.
+        ///             Packed joint weights, colors and tangents use float4.
+        ///             Unpacked colors and tangents also accept float3. The vertex shader assumes
+        ///             opaque alpha and a tangent handedness of +1 when omitted.
         InputLayoutDesc InputLayout;
 
         /// Conversion mode applied to diffuse, specular and emissive textures.
@@ -696,20 +717,19 @@ public:
             PSO_FLAG_USE_SPECULAR_MAP |
             PSO_FLAG_USE_SPECULAR_COLOR_MAP,
 
-        PSO_FLAG_USE_IBL                       = PSO_FLAG_BIT(32),
-        PSO_FLAG_USE_LIGHTS                    = PSO_FLAG_BIT(33),
-        PSO_FLAG_USE_TEXTURE_ATLAS             = PSO_FLAG_BIT(34),
-        PSO_FLAG_ENABLE_TEXCOORD_TRANSFORM     = PSO_FLAG_BIT(35),
-        PSO_FLAG_CONVERT_OUTPUT_TO_SRGB        = PSO_FLAG_BIT(36),
-        PSO_FLAG_ENABLE_CUSTOM_DATA_OUTPUT     = PSO_FLAG_BIT(37),
-        PSO_FLAG_ENABLE_TONE_MAPPING           = PSO_FLAG_BIT(38),
-        PSO_FLAG_UNSHADED                      = PSO_FLAG_BIT(39),
-        PSO_FLAG_COMPUTE_MOTION_VECTORS        = PSO_FLAG_BIT(40),
-        PSO_FLAG_ENABLE_SHADOWS                = PSO_FLAG_BIT(41),
-        PSO_FLAG_USE_MORPH_TARGETS             = PSO_FLAG_BIT(42),
-        PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE = PSO_FLAG_BIT(43),
+        PSO_FLAG_USE_IBL                   = PSO_FLAG_BIT(32),
+        PSO_FLAG_USE_LIGHTS                = PSO_FLAG_BIT(33),
+        PSO_FLAG_USE_TEXTURE_ATLAS         = PSO_FLAG_BIT(34),
+        PSO_FLAG_ENABLE_TEXCOORD_TRANSFORM = PSO_FLAG_BIT(35),
+        PSO_FLAG_CONVERT_OUTPUT_TO_SRGB    = PSO_FLAG_BIT(36),
+        PSO_FLAG_ENABLE_CUSTOM_DATA_OUTPUT = PSO_FLAG_BIT(37),
+        PSO_FLAG_ENABLE_TONE_MAPPING       = PSO_FLAG_BIT(38),
+        PSO_FLAG_UNSHADED                  = PSO_FLAG_BIT(39),
+        PSO_FLAG_COMPUTE_MOTION_VECTORS    = PSO_FLAG_BIT(40),
+        PSO_FLAG_ENABLE_SHADOWS            = PSO_FLAG_BIT(41),
+        PSO_FLAG_USE_MORPH_TARGETS         = PSO_FLAG_BIT(42),
 
-        PSO_FLAG_LAST = PSO_FLAG_ENABLE_TRANSMISSION_COMPOSITE,
+        PSO_FLAG_LAST = PSO_FLAG_USE_MORPH_TARGETS,
 
         PSO_FLAG_FIRST_USER_DEFINED = PSO_FLAG_LAST << 1ull,
 
@@ -810,17 +830,20 @@ public:
         bool operator==(const PSOKey& rhs) const noexcept
         {
             // clang-format off
-            return Hash                      == rhs.Hash      &&
-                   Type                      == rhs.Type      &&
-                   Flags                     == rhs.Flags     &&
-                   CullMode                  == rhs.CullMode  &&
-                   AlphaMode                 == rhs.AlphaMode &&
-                   DebugView                 == rhs.DebugView &&
-                   LoadingAnimation          == rhs.LoadingAnimation &&
-                   UserValue                 == rhs.UserValue &&
-                   HasStaticShaderTextureIds == rhs.HasStaticShaderTextureIds &&
-                   (!HasStaticShaderTextureIds || StaticShaderTextureIds == rhs.StaticShaderTextureIds);
+            if (Hash             != rhs.Hash      ||
+                Type             != rhs.Type      ||
+                Flags            != rhs.Flags     ||
+                CullMode         != rhs.CullMode  ||
+                AlphaMode        != rhs.AlphaMode ||
+                DebugView        != rhs.DebugView ||
+                LoadingAnimation != rhs.LoadingAnimation ||
+                UserValue        != rhs.UserValue)
+                return false;
             // clang-format on
+
+            const size_t NumIds = GetNumRelevantTextureIds();
+            return NumIds == rhs.GetNumRelevantTextureIds() &&
+                std::equal(StaticShaderTextureIds.data(), StaticShaderTextureIds.data() + NumIds, rhs.StaticShaderTextureIds.data());
         }
         bool operator!=(const PSOKey& rhs) const noexcept
         {
@@ -849,6 +872,30 @@ public:
         }
 
     private:
+        // Derived keys may enable textures later. Keep the complete mapping, but hash
+        // and compare only the prefix that can affect this pass.
+        size_t GetNumRelevantTextureIds() const noexcept
+        {
+            if (!HasStaticShaderTextureIds)
+                return 0;
+
+            static_assert(static_cast<size_t>(RenderPassType::Count) == 3, "Please handle the new render pass type below");
+            switch (Type)
+            {
+                case RenderPassType::Main:
+                    return StaticShaderTextureIds.size();
+
+                case RenderPassType::Shadow:
+                case RenderPassType::OITLayers:
+                    static_assert(TEXTURE_ATTRIB_ID_BASE_COLOR == 0, "Base color must be the first texture ID");
+                    return (Flags & PSO_FLAG_USE_COLOR_MAP) ? 1 : 0;
+
+                default:
+                    UNEXPECTED("Unknown render pass type");
+                    return 0;
+            }
+        }
+
         PSO_FLAGS                       Flags                     = PSO_FLAG_NONE;
         RenderPassType                  Type                      = RenderPassType::Main;
         ALPHA_MODE                      AlphaMode                 = ALPHA_MODE_OPAQUE;
@@ -951,8 +998,6 @@ public:
 
     void SetMaterialTexture(IShaderResourceBinding* pSRB, ITextureView* pTexSRV, TEXTURE_ATTRIB_ID TextureId) const;
 
-    void SetTransmissionSceneColor(IShaderResourceBinding* pSRB, ITextureView* pSceneColorSRV) const;
-
     /// Binds a range of the material texture array.
     bool SetMaterialTextures(IShaderResourceBinding* pSRB,
                              ITextureView* const*    ppTextureSRVs,
@@ -1018,11 +1063,6 @@ public:
     Uint32             GetJointsBufferSize() const;
     const char*        GetJointTransformsVarName() const;
     static const char* GetMorphTargetDeltasVarName();
-
-    /// Packs normal into a single 32-bit uint.
-    ///
-    /// \remarks    The function assumes that the input vector is normalized.
-    static inline Uint32 PackVertexNormal(const float3& Normal);
 
     /// Packs vertex position into two 32-bit uints.
     ///
@@ -1252,17 +1292,6 @@ inline void PBR_Renderer::ProcessTexturAttribs(PBR_Renderer::PSO_FLAGS PSOFlags,
         Handler(AttribIndex++, AttribId);
         PSOFlags &= ~GetTextureAttribPSOFlag(AttribId);
     }
-}
-
-inline Uint32 PBR_Renderer::PackVertexNormal(const float3& Normal)
-{
-    if (Normal == float3{})
-        return ~0u;
-
-    Uint32 x = static_cast<Uint32>(clamp((Normal.x + 1.f) * 32767.f, 0.f, 65535.f));
-    Uint32 y = static_cast<Uint32>(clamp((Normal.y + 1.f) * 16383.f, 0.f, 32767.f));
-    Uint32 z = Normal.z >= 0 ? 0 : 1;
-    return x | (y << 16) | (z << 31);
 }
 
 inline void PBR_Renderer::PackVertexPos64(const float3& Pos, const float3& Bias, const float3& Scale, Uint32& U0, Uint32& U1)

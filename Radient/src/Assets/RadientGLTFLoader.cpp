@@ -33,9 +33,10 @@
 #include "GLTFLoader.hpp"
 #include "HashUtils.hpp"
 #include "Import/RadientGLTFConverter.hpp"
-#include "Math/RadientMath.hpp"
+#include "Math/RadientMeshUtils.hpp"
 #include "RadientDataBlob.h"
 #include "RadientMeshImportServices.h"
+#include "Utilities/RadientAbseilFlatHashMap.hpp"
 
 #define TINYGLTF_NO_STB_IMAGE
 #define TINYGLTF_NO_STB_IMAGE_WRITE
@@ -48,6 +49,7 @@
 #include <limits>
 #include <memory>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -144,14 +146,27 @@ struct PrimitiveVertexKey
     };
 };
 
-struct PlannedVertexData
+struct PrimitiveIndexKey
 {
-    RefCntAutoPtr<IRadientMeshVertexData> pVertexData;
+    int    Accessor;
+    int    Mode;
+    Uint32 VertexCount; // Only used for generated indices of non-indexed primitives.
 
-    Uint32 VertexCount = 0;
-    float3 BBMin;
-    float3 BBMax;
+    bool operator==(const PrimitiveIndexKey& Rhs) const noexcept
+    {
+        return Accessor == Rhs.Accessor && Mode == Rhs.Mode && VertexCount == Rhs.VertexCount;
+    }
+
+    struct Hasher
+    {
+        size_t operator()(const PrimitiveIndexKey& Key) const noexcept
+        {
+            return ComputeHash(Key.Accessor, Key.Mode, Key.VertexCount);
+        }
+    };
 };
+
+using PlannedVertexData = RadientGLTFConverter::MeshVertexDataResult;
 
 struct PlannedIndexData
 {
@@ -162,10 +177,11 @@ struct PlannedIndexData
 
 struct PlannedPrimitive
 {
-    Uint32 VertexDataIndex      = ~0u;
-    Uint32 IndexDataIndex       = ~0u;
-    Uint32 SourcePrimitiveIndex = ~0u;
-    int    MaterialId           = -1;
+    Uint32        VertexDataIndex      = ~0u;
+    Uint32        IndexDataIndex       = ~0u;
+    Uint32        SourcePrimitiveIndex = ~0u;
+    int           MaterialId           = -1;
+    RadientBounds LocalBounds;
 };
 
 struct PlannedMesh
@@ -173,6 +189,35 @@ struct PlannedMesh
     std::string                   Name;
     std::vector<PlannedPrimitive> Primitives;
 };
+
+using PrimitiveBoundsKey = std::tuple<int, int, Uint32>; // POSITION accessor, index accessor, drawn element count.
+
+struct CachedPrimitiveBounds
+{
+    RadientBounds Bounds{};
+    bool          Valid = false;
+};
+
+// The vertex and index accessors have already been validated by the converter.
+bool ComputePrimitiveBounds(const GLTF::TinyGltfModelView& Model, const PrimitiveBoundsKey& Key, RadientBounds& Bounds)
+{
+    const auto& [PositionAccessor, IndexAccessor, ElementCount] = Key;
+
+    const auto   Positions = GLTF::GetGltfDataInfo(Model, PositionAccessor);
+    const Uint32 Stride    = static_cast<Uint32>(Positions.ByteStride);
+    if (IndexAccessor < 0)
+        return RadientMeshUtils::ComputePositionBounds(Positions.pData, Stride, ElementCount, Bounds);
+
+    const auto   Indices     = GLTF::GetGltfDataInfo(Model, IndexAccessor);
+    const Uint32 VertexCount = static_cast<Uint32>(Positions.Count);
+    switch (Indices.Accessor.GetComponentType())
+    {
+        case VT_UINT8: return RadientMeshUtils::ComputeIndexedBounds<Uint8>(Positions.pData, Stride, VertexCount, Indices.pData, ElementCount, Bounds);
+        case VT_UINT16: return RadientMeshUtils::ComputeIndexedBounds<Uint16>(Positions.pData, Stride, VertexCount, Indices.pData, ElementCount, Bounds);
+        case VT_UINT32: return RadientMeshUtils::ComputeIndexedBounds<Uint32>(Positions.pData, Stride, VertexCount, Indices.pData, ElementCount, Bounds);
+        default: return false;
+    }
+}
 
 class RadientGLTFGeometryPlan
 {
@@ -192,19 +237,23 @@ public:
         m_VertexDataMap.clear();
         m_IndexData.clear();
         m_IndexDataMap.clear();
+        m_PrimitiveBounds.clear();
         m_Meshes.clear();
         m_ScannedMeshes.clear();
 
         m_Meshes.resize(m_GltfModel.GetMeshCount());
         m_ScannedMeshes.resize(m_GltfModel.GetMeshCount(), false);
 
-        std::vector<int> NodesToScan;
+        std::unordered_set<int> VisitedNodes;
 
-        if (m_GltfModel.GetSceneCount() == 0 || SceneIndex < 0)
+        if (m_GltfModel.GetSceneCount() == 0)
         {
-            NodesToScan.reserve(m_GltfModel.GetNodeCount());
             for (size_t NodeIndex = 0; NodeIndex < m_GltfModel.GetNodeCount(); ++NodeIndex)
-                NodesToScan.push_back(static_cast<int>(NodeIndex));
+            {
+                const RADIENT_STATUS Status = ScanNode(static_cast<int>(NodeIndex), VisitedNodes);
+                if (RADIENT_FAILED(Status))
+                    return Status;
+            }
         }
         else if (SceneIndex >= static_cast<int>(m_GltfModel.GetSceneCount()))
         {
@@ -212,18 +261,21 @@ public:
         }
         else
         {
-            const auto GltfScene = m_GltfModel.GetScene(SceneIndex);
-            NodesToScan.reserve(GltfScene.GetNodeCount());
-            for (size_t NodeIndex = 0; NodeIndex < GltfScene.GetNodeCount(); ++NodeIndex)
-                NodesToScan.push_back(GltfScene.GetNodeId(NodeIndex));
-        }
-
-        std::unordered_set<int> VisitedNodes;
-        for (int NodeIndex : NodesToScan)
-        {
-            const RADIENT_STATUS Status = ScanNode(NodeIndex, VisitedNodes);
-            if (RADIENT_FAILED(Status))
-                return Status;
+            // Match the metadata builder: import every scene when SceneIndex is
+            // negative, but only visit nodes reachable from the scene roots.
+            // The roots themselves must pass through ScanNode's bounds check.
+            const int FirstScene = SceneIndex >= 0 ? SceneIndex : 0;
+            const int EndScene   = SceneIndex >= 0 ? SceneIndex + 1 : static_cast<int>(m_GltfModel.GetSceneCount());
+            for (int SceneId = FirstScene; SceneId < EndScene; ++SceneId)
+            {
+                const GLTF::TinyGltfSceneView GltfScene = m_GltfModel.GetScene(SceneId);
+                for (size_t NodeIndex = 0; NodeIndex < GltfScene.GetNodeCount(); ++NodeIndex)
+                {
+                    const RADIENT_STATUS Status = ScanNode(GltfScene.GetNodeId(NodeIndex), VisitedNodes);
+                    if (RADIENT_FAILED(Status))
+                        return Status;
+                }
+            }
         }
 
         return RADIENT_STATUS_OK;
@@ -292,23 +344,105 @@ private:
 
         for (size_t PrimitiveIndex = 0; PrimitiveIndex < GltfMesh.GetPrimitiveCount(); ++PrimitiveIndex)
         {
-            const auto GltfPrimitive = GltfMesh.GetPrimitive(PrimitiveIndex);
+            const GLTF::TinyGltfPrimitiveView GltfPrimitive = GltfMesh.GetPrimitive(PrimitiveIndex);
+            const int                         Mode          = GltfPrimitive.GetMode();
+            switch (Mode)
+            {
+                case TINYGLTF_MODE_TRIANGLES:
+                case TINYGLTF_MODE_TRIANGLE_STRIP:
+                case TINYGLTF_MODE_TRIANGLE_FAN:
+                    break;
+
+                case TINYGLTF_MODE_POINTS:
+                case TINYGLTF_MODE_LINE:
+                case TINYGLTF_MODE_LINE_LOOP:
+                case TINYGLTF_MODE_LINE_STRIP:
+                    LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                        " uses unsupported primitive mode ", Mode, "; skipping the primitive");
+                    continue;
+
+                default:
+                    LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                        " uses invalid primitive mode ", Mode, "; skipping the primitive");
+                    continue;
+            }
+
+            const int* pPositionAccessor = GltfPrimitive.GetAttribute(GLTF::PositionAttributeName);
+            if (pPositionAccessor == nullptr)
+            {
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " has no POSITION attribute; skipping the primitive");
+                continue;
+            }
+
+            // Validate topology before scheduling vertex or index processing.
+            // Non-indexed primitives assemble their vertices in accessor order.
+            const int ElementAccessor = GltfPrimitive.GetIndicesId() != -1 ? GltfPrimitive.GetIndicesId() : *pPositionAccessor;
+            if (ElementAccessor < 0 || static_cast<size_t>(ElementAccessor) >= m_GltfModel.GetAccessorCount())
+            {
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " references invalid element accessor ", ElementAccessor, "; skipping the primitive");
+                continue;
+            }
+
+            const size_t ElementCount = m_GltfModel.GetAccessor(ElementAccessor).GetCount();
+            if (ElementCount < 3)
+            {
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " has invalid element count ", ElementCount, " for primitive mode ", Mode,
+                                    "; skipping the primitive");
+                continue;
+            }
+
+            if (Mode == TINYGLTF_MODE_TRIANGLES && ElementCount % 3 != 0)
+            {
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " has ", ElementCount % 3, " trailing elements; ignoring the incomplete triangle");
+            }
 
             Uint32 VertexDataIndex = ~0u;
 
+            // Malformed or unsupported geometry affects only this primitive.
+            // Operational failures, such as cancellation, still abort the import.
             RADIENT_STATUS Status = GetOrCreateVertexData(GltfPrimitive, VertexDataIndex);
             if (RADIENT_FAILED(Status))
-                return Status;
+            {
+                if (Status != RADIENT_STATUS_INVALID_DATA && Status != RADIENT_STATUS_UNSUPPORTED)
+                    return Status;
+
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " has invalid or unsupported vertex data; skipping the primitive");
+                continue;
+            }
 
             Uint32 IndexDataIndex = ~0u;
-            if (GltfPrimitive.GetIndicesId() >= 0)
+            if (GltfPrimitive.GetIndicesId() >= 0 || Mode != TINYGLTF_MODE_TRIANGLES)
             {
-                Status = GetOrCreateIndexData(GltfPrimitive, IndexDataIndex);
+                Status = GetOrCreateIndexData(GltfPrimitive, m_VertexData[VertexDataIndex].VertexCount, IndexDataIndex);
                 if (RADIENT_FAILED(Status))
-                    return Status;
+                {
+                    if (Status != RADIENT_STATUS_INVALID_DATA && Status != RADIENT_STATUS_UNSUPPORTED)
+                        return Status;
+
+                    LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                        " has invalid or unsupported index data; skipping the primitive");
+                    continue;
+                }
+            }
+
+            // Strip and fan expansion reuses the same source elements. In a triangle
+            // list only complete triangles contribute to the primitive's bounds.
+            const Uint32  DrawnElements = static_cast<Uint32>(Mode == TINYGLTF_MODE_TRIANGLES ? ElementCount - ElementCount % 3 : ElementCount);
+            RadientBounds Bounds;
+            if (!GetPrimitiveBounds(*pPositionAccessor, GltfPrimitive.GetIndicesId(), DrawnElements, m_VertexData[VertexDataIndex], Bounds))
+            {
+                LOG_WARNING_MESSAGE("GLTF mesh '", Mesh.Name, "' primitive ", PrimitiveIndex,
+                                    " has invalid positions or indices; skipping the primitive");
+                continue;
             }
 
             PlannedPrimitive& Primitive    = Mesh.Primitives.emplace_back();
+            Primitive.LocalBounds          = Bounds;
             Primitive.VertexDataIndex      = VertexDataIndex;
             Primitive.IndexDataIndex       = IndexDataIndex;
             Primitive.SourcePrimitiveIndex = static_cast<Uint32>(PrimitiveIndex);
@@ -316,6 +450,31 @@ private:
         }
 
         return RADIENT_STATUS_OK;
+    }
+
+    bool GetPrimitiveBounds(int                      PositionAccessor,
+                            int                      IndexAccessor,
+                            Uint32                   ElementCount,
+                            const PlannedVertexData& VertexData,
+                            RadientBounds&           Bounds)
+    {
+        if (IndexAccessor < 0 && ElementCount == VertexData.VertexCount)
+        {
+            Bounds = VertexData.PositionBounds;
+            return !VertexData.HasNonFinitePositions;
+        }
+
+        // Only the referenced positions affect bounds. Cache invalid ranges too
+        // so each primitive can report its own warning without repeating the scan.
+        const PrimitiveBoundsKey Key{PositionAccessor, IndexAccessor, ElementCount};
+        auto [It, Inserted]          = m_PrimitiveBounds.try_emplace(Key);
+        CachedPrimitiveBounds& Entry = It->second;
+        if (Inserted)
+        {
+            Entry.Valid = ComputePrimitiveBounds(m_GltfModel, Key, Entry.Bounds);
+        }
+        Bounds = Entry.Bounds;
+        return Entry.Valid;
     }
 
     RADIENT_STATUS GetOrCreateVertexData(const GLTF::TinyGltfPrimitiveView& GltfPrimitive,
@@ -335,24 +494,22 @@ private:
         if (RADIENT_FAILED(Result.Status) || Result.pVertexData == nullptr)
             return RADIENT_FAILED(Result.Status) ? Result.Status : RADIENT_STATUS_FAILED;
 
-        PlannedVertexData VertexData;
-        VertexData.pVertexData = std::move(Result.pVertexData);
-        VertexData.VertexCount = Result.VertexCount;
-        VertexData.BBMin       = Result.BBMin;
-        VertexData.BBMax       = Result.BBMax;
-
         VertexDataIndex = static_cast<Uint32>(m_VertexData.size());
-        m_VertexData.emplace_back(std::move(VertexData));
+        m_VertexData.emplace_back(std::move(Result));
         m_VertexDataMap.emplace(Key, VertexDataIndex);
         return RADIENT_STATUS_OK;
     }
 
     RADIENT_STATUS GetOrCreateIndexData(const GLTF::TinyGltfPrimitiveView& GltfPrimitive,
+                                        Uint32                             VertexCount,
                                         Uint32&                            IndexDataIndex)
     {
         const int IndexAccessor = GltfPrimitive.GetIndicesId();
+        // Topology affects the expanded index sequence. Without an accessor,
+        // the sequence depends only on the mode and the number of vertices.
+        const PrimitiveIndexKey Key{IndexAccessor, GltfPrimitive.GetMode(), IndexAccessor < 0 ? VertexCount : 0};
 
-        auto IndexDataIt = m_IndexDataMap.find(IndexAccessor);
+        auto IndexDataIt = m_IndexDataMap.find(Key);
         if (IndexDataIt != m_IndexDataMap.end())
         {
             IndexDataIndex = IndexDataIt->second;
@@ -370,7 +527,7 @@ private:
 
         IndexDataIndex = static_cast<Uint32>(m_IndexData.size());
         m_IndexData.emplace_back(std::move(IndexData));
-        m_IndexDataMap.emplace(IndexAccessor, IndexDataIndex);
+        m_IndexDataMap.emplace(Key, IndexDataIndex);
         return RADIENT_STATUS_OK;
     }
 
@@ -382,7 +539,8 @@ private:
     std::vector<PlannedVertexData>                                             m_VertexData;
     std::unordered_map<PrimitiveVertexKey, Uint32, PrimitiveVertexKey::Hasher> m_VertexDataMap;
     std::vector<PlannedIndexData>                                              m_IndexData;
-    std::unordered_map<int, Uint32>                                            m_IndexDataMap;
+    std::unordered_map<PrimitiveIndexKey, Uint32, PrimitiveIndexKey::Hasher>   m_IndexDataMap;
+    absl::flat_hash_map<PrimitiveBoundsKey, CachedPrimitiveBounds>             m_PrimitiveBounds;
     std::vector<PlannedMesh>                                                   m_Meshes;
     std::vector<bool>                                                          m_ScannedMeshes;
 };
@@ -550,7 +708,7 @@ RADIENT_STATUS CreateMorphTargetDataAssets(GLTF::Mesh&                          
 
                 for (size_t AttributeIndex = 0; AttributeIndex < Target.Attributes.size(); ++AttributeIndex)
                 {
-                    const MorphTargetAttributeSchema& Attribute = Target.Attributes[AttributeIndex];
+                    const MorphTargetAttributeSchema& Attribute                = Target.Attributes[AttributeIndex];
                     AttributeDescs[TargetIndex][AttributeIndex].Semantic       = Attribute.Semantic.c_str();
                     AttributeDescs[TargetIndex][AttributeIndex].ComponentCount = Attribute.ComponentCount;
 
@@ -655,6 +813,11 @@ public:
         return m_Status;
     }
 
+    bool UsesDefaultMaterial() const
+    {
+        return m_UsesDefaultMaterial;
+    }
+
     GLTF::Mesh* GetLoadedMesh(int LoadedMeshId)
     {
         return LoadedMeshId >= 0 && static_cast<size_t>(LoadedMeshId) < m_Model.Meshes.size() ?
@@ -677,12 +840,15 @@ public:
         pNewMesh->Name      = GltfMesh.GetName();
 
         const PlannedMesh* pPlannedMesh = m_GeometryPlan.GetMesh(GltfMeshIndex);
-        if (pPlannedMesh == nullptr ||
-            pPlannedMesh->Primitives.empty())
+        if (pPlannedMesh == nullptr || GltfMesh.GetPrimitiveCount() == 0)
         {
             m_Status = RADIENT_STATUS_INVALID_DATA;
             return pNewMesh;
         }
+        // Preserve the node metadata when every primitive was skipped, but do
+        // not create an empty Radient mesh asset.
+        if (pPlannedMesh->Primitives.empty())
+            return pNewMesh;
 
         std::vector<RadientMeshPrimitiveCreateInfo> Primitives;
         std::vector<Uint32>                         GeometryIndices;
@@ -763,8 +929,8 @@ public:
                                                                               0u,
                                                                               pVertexData->VertexCount,
                                                                               MaterialSlot,
-                                                                              pVertexData->BBMin,
-                                                                              pVertexData->BBMax);
+                                                                              RadientMath::ToFloat3(PlannedPrimitive.LocalBounds.Min),
+                                                                              RadientMath::ToFloat3(PlannedPrimitive.LocalBounds.Max));
 
             const auto GltfPrimitive = GltfMesh.GetPrimitive(PlannedPrimitive.SourcePrimitiveIndex);
             if (!GLTF::LoadMorphTargets(GltfModel, GltfPrimitive, pVertexData->VertexCount, NewPrimitive))
@@ -777,11 +943,17 @@ public:
 
             RadientMeshPrimitiveCreateInfo& Primitive = Primitives.emplace_back();
             Primitive.FirstElement                    = 0;
-            Primitive.ElementCount                    = pIndexData != nullptr ? IndexCount : pVertexData->VertexCount;
+            Primitive.pLocalBounds                    = &PlannedPrimitive.LocalBounds;
+            // Indexed counts already exclude incomplete triangles. Keep the
+            // full non-indexed vertex data, but draw only complete triangles.
+            Primitive.ElementCount = pIndexData != nullptr ? IndexCount : pVertexData->VertexCount - pVertexData->VertexCount % 3;
             if (PlannedPrimitive.MaterialId >= 0 && static_cast<size_t>(PlannedPrimitive.MaterialId) < m_Materials.size())
                 Primitive.pMaterial = m_Materials[static_cast<size_t>(PlannedPrimitive.MaterialId)];
-            else if (PlannedPrimitive.MaterialId < 0)
+            else if (PlannedPrimitive.MaterialId < 0 && m_pDefaultMaterial != nullptr)
+            {
                 Primitive.pMaterial = m_pDefaultMaterial;
+                m_UsesDefaultMaterial = true;
+            }
 
             GeometryIndices.push_back(LocalGeometryIndex);
         }
@@ -821,6 +993,7 @@ public:
         ViewCI.pGeometryIndices = GeometryIndices.data();
         ViewCI.pGeometryData    = MeshGeometryData.data();
         ViewCI.GeometryCount    = static_cast<Uint32>(MeshGeometryData.size());
+        ViewCI.Name             = pNewMesh->Name.c_str();
 
         RefCntAutoPtr<IRadientMeshAsset> pMeshAsset;
 
@@ -846,6 +1019,7 @@ private:
     const MaterialAssetList&       m_Materials;
     IRadientMaterialAsset*         m_pDefaultMaterial = nullptr;
     MeshAssetList&                 m_Meshes;
+    bool                           m_UsesDefaultMaterial = false;
     RADIENT_STATUS                 m_Status = RADIENT_STATUS_OK;
 };
 
@@ -869,7 +1043,7 @@ RadientImport::TextureAssetList LoadTextures(IRadientAssetManager&              
     for (Uint32 TextureIndex = 0; TextureIndex < TextureCount; ++TextureIndex)
     {
         GLTF::TextureSourceInfo Source;
-        if (!pDocument->GetTextureSourceInfo(TextureIndex, Source))
+        if (!pDocument->GetTextureSourceInfo(TextureIndex, Source, false))
         {
             LOG_ERROR_MESSAGE("Failed to resolve GLTF texture source ", TextureIndex, " in '", SourceURI, "'");
             continue;
@@ -882,9 +1056,9 @@ RadientImport::TextureAssetList LoadTextures(IRadientAssetManager&              
 
         RadientTextureLoadInfo LoadInfo;
         LoadInfo.URI = TextureURI.c_str();
-        // External image URIs returned by GetTextureSourceInfo() are already
-        // resolved relative to the GLTF document, so no base URI is needed.
-        LoadInfo.BaseURI = nullptr;
+        // GLTF escaping is decoded once by Document. Leave the path relative
+        // and let the resolver anchor it to the referring asset.
+        LoadInfo.BaseURI = !Source.URI.empty() ? SourceURI.c_str() : nullptr;
 
         const TextureColorSpaceUsage& Usage = TextureUsages[TextureIndex];
         if (Usage.SRGB && Usage.Linear)
@@ -898,7 +1072,7 @@ RadientImport::TextureAssetList LoadTextures(IRadientAssetManager&              
         if (Source.pData != nullptr)
         {
             // Retain the document while queued loads or decoders reference its image bytes.
-            auto pDocumentOwner = std::make_unique<std::shared_ptr<const GLTF::Document>>(pDocument);
+            auto                      pDocumentOwner = std::make_unique<std::shared_ptr<const GLTF::Document>>(pDocument);
             RadientDataBlobCreateInfo BlobCI;
             BlobCI.pData     = Source.pData;
             BlobCI.Size      = Source.DataSize;
@@ -926,11 +1100,11 @@ RadientImport::TextureAssetList LoadTextures(IRadientAssetManager&              
     return Textures;
 }
 
-RADIENT_STATUS CreateImportedMaterial(IRadientAssetManager&        AssetManager,
-                                      const GLTF::Material&        Material,
-                                      IRadientTextureAsset* const* ppTextures,
-                                      Uint32                       TextureCount,
-                                      IRadientMaterialAsset**      ppMaterial)
+RADIENT_STATUS CreateImportedMaterial(IRadientAssetManager&                   AssetManager,
+                                      const Char*                             Name,
+                                      const GLTF::Material&                   Material,
+                                      absl::Span<IRadientTextureAsset* const> Textures,
+                                      IRadientMaterialAsset**                 ppMaterial)
 {
     if (ppMaterial == nullptr)
         return RADIENT_STATUS_INVALID_ARGUMENT;
@@ -950,7 +1124,7 @@ RADIENT_STATUS CreateImportedMaterial(IRadientAssetManager&        AssetManager,
         return Status;
 
     RefCntAutoPtr<IRadientMaterialAsset> pMaterial;
-    Status = AssetManager.CreateMaterial(pDefinition, pMaterial.GetAddressOfEmpty());
+    Status = AssetManager.CreateMaterial({pDefinition, Name}, pMaterial.GetAddressOfEmpty());
     if (Status != RADIENT_STATUS_OK)
         return Status;
 
@@ -960,7 +1134,7 @@ RADIENT_STATUS CreateImportedMaterial(IRadientAssetManager&        AssetManager,
         return Status;
 
     Status = RadientGLTFConverter::PopulateMaterial(
-        Material, ppTextures, TextureCount, *pDefinition, *pWriter);
+        Material, Textures, *pDefinition, *pWriter);
     if (Status != RADIENT_STATUS_OK)
         return Status;
 
@@ -993,9 +1167,9 @@ RadientImport::MaterialAssetList LoadMaterials(IRadientAssetManager&            
 
         const RADIENT_STATUS Status =
             CreateImportedMaterial(AssetManager,
+                                   pDocument->GetModel().materials[MaterialIndex].name.c_str(),
                                    Material,
-                                   RawTextures.empty() ? nullptr : RawTextures.data(),
-                                   static_cast<Uint32>(RawTextures.size()),
+                                   RawTextures,
                                    Materials[MaterialIndex].GetAddressOfEmpty());
         if (RADIENT_FAILED(Status) || Materials[MaterialIndex] == nullptr)
         {
@@ -1046,7 +1220,23 @@ RADIENT_STATUS LoadScene(IRadientMeshImportServices&             MeshImportServi
     if (RADIENT_FAILED(MeshStatus))
         return MeshStatus;
 
-    return RadientGLTFConverter::ExtractSceneGraph(MetadataModel, Scene, pAssetManager, pDocument.get());
+    // The metadata builder retains meshes even when all their primitives were
+    // skipped. Keep their nodes, but omit mesh-specific state from the import.
+    for (GLTF::Node& Node : MetadataModel.Nodes)
+    {
+        if (Node.pMesh != nullptr && Node.pMesh->Primitives.empty())
+        {
+            Node.pMesh = nullptr;
+            Node.pSkin = nullptr;
+            Node.Weights.clear();
+        }
+    }
+
+    Status = RadientGLTFConverter::ExtractSceneGraph(MetadataModel, Scene, pAssetManager, pDocument.get());
+    // Append the shared fallback once, after resolving authored material indices.
+    if (Status == RADIENT_STATUS_OK && MeshLoader.UsesDefaultMaterial())
+        Scene.Materials.emplace_back(pDefaultMaterial);
+    return Status;
 }
 
 } // namespace RadientGLTFLoader

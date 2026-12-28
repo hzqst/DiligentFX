@@ -25,10 +25,12 @@
  */
 
 #include "TempDirectory.hpp"
+#include "FileSystem.hpp"
 #include "TestingEnvironment.hpp"
 #include "gtest/gtest.h"
 
 #include "Assets/RadientAssetManagerImpl.hpp"
+#include "Assets/RadientAssetResolver.hpp"
 #include "Assets/RadientGLTFLoader.hpp"
 #include "Assets/RadientMaterialAssetManager.hpp"
 #include "Assets/RadientMeshAssetManager.hpp"
@@ -45,13 +47,21 @@
 #include "RadientTypesX.hpp"
 #include "ThreadPool.hpp"
 
+#define TINYGLTF_NO_STB_IMAGE
+#define TINYGLTF_NO_STB_IMAGE_WRITE
+#include "../../../../../DiligentTools/ThirdParty/tinygltf/tiny_gltf.h"
+
+#include <algorithm>
 #include <array>
+#include <limits>
+#include <map>
 #include <atomic>
 #include <chrono>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <future>
+#include <iterator>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -82,7 +92,7 @@ const std::array<float, 9> WideTrianglePositions{
 const std::array<Uint16, 3> TriangleIndices{0, 1, 2};
 const std::array<Uint16, 3> ReversedTriangleIndices{0, 2, 1};
 
-std::string WriteGLTFMeshFile(const TempDirectory& TempDir, bool WithMaterial, bool Indexed = true)
+std::string WriteGLTFMeshFile(const TempDirectory& TempDir, bool WithMaterial, bool Indexed = true, const char* SceneGraph = nullptr)
 {
     std::vector<Uint8> Buffer;
     Buffer.reserve(sizeof(float) * TrianglePositions.size() + sizeof(Uint16) * TriangleIndices.size());
@@ -95,12 +105,18 @@ std::string WriteGLTFMeshFile(const TempDirectory& TempDir, bool WithMaterial, b
 
     WriteBinaryFile(TempDir, "mesh.bin", Buffer);
 
-    std::ostringstream GLTF;
-    GLTF << R"GLTF({
-    "asset": {"version": "2.0"},
+    if (SceneGraph == nullptr)
+    {
+        SceneGraph = R"GLTF(
     "scene": 0,
     "scenes": [{"name": "MainScene", "nodes": [0]}],
-    "nodes": [{"name": "TriangleNode", "mesh": 0, "translation": [1, 2, 3], "scale": [2, 3, 4]}],
+    "nodes": [{"name": "TriangleNode", "mesh": 0, "translation": [1, 2, 3], "scale": [2, 3, 4]}])GLTF";
+    }
+
+    std::ostringstream GLTF;
+    GLTF << R"GLTF({
+    "asset": {"version": "2.0"},)GLTF"
+         << SceneGraph << R"GLTF(,
     "buffers": [{"uri": "mesh.bin", "byteLength": )GLTF"
          << Buffer.size() << R"GLTF(}],
     "bufferViews": [
@@ -144,6 +160,286 @@ std::string WriteGLTFMeshFile(const TempDirectory& TempDir, bool WithMaterial, b
 })GLTF";
 
     return WriteGLTFFile(TempDir, WithMaterial ? "mesh_with_material.gltf" : (Indexed ? "mesh.gltf" : "nonindexed_mesh.gltf"), GLTF.str().c_str());
+}
+
+const std::array<Float32, 15> TopologyPositions{
+    0.f, 0.f, 0.f,
+    1.f, 0.f, 0.f,
+    0.f, 1.f, 0.f,
+    1.f, 1.f, 0.f,
+    0.f, 2.f, 0.f};
+
+struct TopologyMesh
+{
+    int    Mode;
+    Uint32 PositionAccessor;
+    bool   Indexed;
+};
+
+std::string WriteGLTFTopologyMeshesFile(const TempDirectory&             TempDir,
+                                        const std::vector<TopologyMesh>& Meshes,
+                                        Uint32                           ElementCount = 5)
+{
+    std::array<Float32, 15> OtherPositions = TopologyPositions;
+    for (Float32& Component : OtherPositions)
+    {
+        Component *= 2.f;
+    }
+    std::array<Uint16, 5> Indices{4, 1, 3, 0, 2};
+    if (ElementCount < Indices.size())
+    {
+        for (Uint32 Index = 0; Index < ElementCount; ++Index)
+        {
+            Indices[Index] = static_cast<Uint16>(Index);
+        }
+    }
+    std::vector<Uint8> Buffer;
+    const size_t       PositionOffset = AppendBytes(Buffer, TopologyPositions);
+    const size_t       OtherOffset    = AppendBytes(Buffer, OtherPositions);
+    const size_t       IndexOffset    = AppendBytes(Buffer, Indices);
+    WriteBinaryFile(TempDir, "topology.bin", Buffer);
+
+    std::ostringstream GLTF;
+    GLTF << R"GLTF({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[)GLTF";
+    for (size_t MeshIndex = 0; MeshIndex < Meshes.size(); ++MeshIndex)
+    {
+        if (MeshIndex != 0)
+        {
+            GLTF << ',';
+        }
+        GLTF << MeshIndex;
+    }
+    GLTF << R"GLTF(]}],"nodes":[)GLTF";
+    for (size_t MeshIndex = 0; MeshIndex < Meshes.size(); ++MeshIndex)
+    {
+        if (MeshIndex != 0)
+        {
+            GLTF << ',';
+        }
+        GLTF << R"GLTF({"mesh":)GLTF" << MeshIndex << '}';
+    }
+    GLTF << R"GLTF(],"buffers":[{"uri":"topology.bin","byteLength":)GLTF" << Buffer.size()
+         << R"GLTF(}],"bufferViews":[{"buffer":0,"byteOffset":)GLTF" << PositionOffset
+         << R"GLTF(,"byteLength":)GLTF" << sizeof(TopologyPositions)
+         << R"GLTF(},{"buffer":0,"byteOffset":)GLTF" << OtherOffset
+         << R"GLTF(,"byteLength":)GLTF" << sizeof(OtherPositions)
+         << R"GLTF(},{"buffer":0,"byteOffset":)GLTF" << IndexOffset
+         << R"GLTF(,"byteLength":)GLTF" << sizeof(Indices)
+         << R"GLTF(}],"accessors":[
+        {"bufferView":0,"componentType":5126,"count":)GLTF"
+         << ElementCount
+         << R"GLTF(,"type":"VEC3","min":[0,0,0],"max":[1,2,0]},
+        {"bufferView":1,"componentType":5126,"count":)GLTF"
+         << ElementCount
+         << R"GLTF(,"type":"VEC3","min":[0,0,0],"max":[2,4,0]},
+        {"bufferView":0,"componentType":5126,"count":)GLTF"
+         << ElementCount - 1
+         << R"GLTF(,"type":"VEC3","min":[0,0,0],"max":[1,1,0]},
+        {"bufferView":2,"componentType":5123,"count":)GLTF"
+         << ElementCount
+         << R"GLTF(,"type":"SCALAR"}],"meshes":[)GLTF";
+    for (size_t MeshIndex = 0; MeshIndex < Meshes.size(); ++MeshIndex)
+    {
+        if (MeshIndex != 0)
+        {
+            GLTF << ',';
+        }
+        const TopologyMesh& Mesh = Meshes[MeshIndex];
+        GLTF << R"GLTF({"primitives":[{"attributes":{"POSITION":)GLTF" << Mesh.PositionAccessor
+             << R"GLTF(},"mode":)GLTF" << Mesh.Mode;
+        if (Mesh.Indexed)
+        {
+            GLTF << R"GLTF(,"indices":3)GLTF";
+        }
+        GLTF << "}]}";
+    }
+    GLTF << "]}";
+    return WriteGLTFFile(TempDir, "topology.gltf", GLTF.str().c_str());
+}
+
+class ScopedTopologyWarningCapture final
+{
+public:
+    ScopedTopologyWarningCapture() :
+        m_PreviousCallback{DebugMessageCallback}
+    {
+        EXPECT_EQ(s_pActive, nullptr);
+        s_pActive = this;
+        SetDebugMessageCallback(Callback);
+    }
+
+    ~ScopedTopologyWarningCapture()
+    {
+        SetDebugMessageCallback(m_PreviousCallback);
+        s_pActive = nullptr;
+    }
+
+    Uint32 WarningCount = 0;
+
+private:
+    static void DILIGENT_CALL_TYPE Callback(DEBUG_MESSAGE_SEVERITY Severity,
+                                            const Char*            Message,
+                                            const Char*            Function,
+                                            const Char*            File,
+                                            int                    Line)
+    {
+        if (Severity == DEBUG_MESSAGE_SEVERITY_WARNING &&
+            (std::strstr(Message, "skipping the primitive") != nullptr ||
+             std::strstr(Message, "ignoring the incomplete triangle") != nullptr))
+        {
+            ++s_pActive->WarningCount;
+        }
+        if (s_pActive->m_PreviousCallback != nullptr)
+        {
+            s_pActive->m_PreviousCallback(Severity, Message, Function, File, Line);
+        }
+    }
+
+    const DebugMessageCallbackType              m_PreviousCallback;
+    static inline ScopedTopologyWarningCapture* s_pActive = nullptr;
+};
+
+std::string WriteGLTFMixedTopologyFile(const TempDirectory& TempDir, bool WithSupportedPrimitives)
+{
+    const std::array<Float32, 12> Positions{0.f, 0.f, 0.f, 1.f, 0.f, 0.f, 0.f, 1.f, 0.f, 1.f, 1.f, 0.f};
+    const std::array<Uint16, 4>   Indices{0, 1, 2, 3};
+    std::vector<Uint8>            Buffer;
+    AppendBytes(Buffer, Positions);
+    AppendBytes(Buffer, Indices);
+    WriteBinaryFile(TempDir, "mixed_topology.bin", Buffer);
+
+    std::ostringstream GLTF;
+    GLTF << R"GLTF({
+    "asset": {"version": "2.0"},
+    "scene": 0,
+    "scenes": [{"name": "TopologyScene", "nodes": [0]}],
+    "nodes": [
+        {"name": "SkippedRoot", "mesh": 0, "translation": [1, 2, 3], "children": [1, 2, 3]},
+        {"name": "ChildMesh", "mesh": 1, "translation": [4, 5, 6]},
+        {"name": "CameraNode", "camera": 0},
+        {"name": "SkippedInstance", "mesh": 0, "translation": [7, 8, 9]}
+    ],
+    "cameras": [{"type": "orthographic", "orthographic": {"xmag": 4, "ymag": 3, "znear": 0.5, "zfar": 100}}],
+    "buffers": [{"uri": "mixed_topology.bin", "byteLength": 56}],
+    "bufferViews": [
+        {"buffer": 0, "byteOffset": 0, "byteLength": 48},
+        {"buffer": 0, "byteOffset": 48, "byteLength": 8}
+    ],
+    "accessors": [
+        {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+        {"bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR"},
+        {"bufferView": 0, "componentType": 5126, "count": 2, "type": "VEC3", "min": [0, 0, 0], "max": [1, 0, 0]},
+        {"bufferView": 1, "componentType": 5123, "count": 2, "type": "SCALAR"},
+        {"bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "min": [0, 0, 0], "max": [1, 1, 0]},
+        {"bufferView": 1, "componentType": 5123, "count": 4, "type": "SCALAR"}
+    ],
+    "meshes": [)GLTF";
+    for (Uint32 MeshIndex = 0; MeshIndex < 2; ++MeshIndex)
+    {
+        if (MeshIndex != 0)
+        {
+            GLTF << ',';
+        }
+        GLTF << R"GLTF({"primitives":[)GLTF";
+        for (int Mode : {0, 1, 2, 3, -1, 7})
+        {
+            if (Mode != 0)
+            {
+                GLTF << ',';
+            }
+            GLTF << R"GLTF({"attributes":{"POSITION":0},"indices":1,"mode":)GLTF" << Mode << '}';
+            if (WithSupportedPrimitives && MeshIndex == 1 && Mode >= 0 && Mode < 3)
+            {
+                GLTF << R"GLTF(,{"attributes":{"POSITION":0},"indices":1,"mode":)GLTF" << Mode + 4 << '}';
+            }
+        }
+        for (int Mode : {4, 5, 6})
+        {
+            const Uint32 PositionAccessor = 2;
+            const Uint32 IndexAccessor    = 3;
+            GLTF << R"GLTF(,{"attributes":{"POSITION":)GLTF" << PositionAccessor
+                 << R"GLTF(},"indices":)GLTF" << IndexAccessor << R"GLTF(,"mode":)GLTF" << Mode << '}';
+            GLTF << R"GLTF(,{"attributes":{"POSITION":)GLTF" << PositionAccessor
+                 << R"GLTF(},"mode":)GLTF" << Mode << '}';
+            GLTF << R"GLTF(,{"attributes":{"NORMAL":0},"indices":1,"mode":)GLTF" << Mode << '}';
+            GLTF << R"GLTF(,{"attributes":{"NORMAL":0},"mode":)GLTF" << Mode << '}';
+        }
+        GLTF << "]}";
+    }
+    GLTF << "]}";
+    return WriteGLTFFile(TempDir, "mixed_topology.gltf", GLTF.str().c_str());
+}
+
+void ExpectTopologySceneHierarchy(const RadientImport::ImportedDocument& Scene)
+{
+    EXPECT_EQ(Scene.DefaultSceneId, 0u);
+    ASSERT_EQ(Scene.Scenes.size(), 1u);
+    EXPECT_EQ(Scene.Scenes[0].Name, "TopologyScene");
+    ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+    EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+    ASSERT_EQ(Scene.Nodes.size(), 4u);
+    EXPECT_EQ(Scene.Nodes[0].Name, "SkippedRoot");
+    EXPECT_EQ(Scene.Nodes[0].pMesh, nullptr);
+    ExpectFloat3Near(Scene.Nodes[0].Transform.Position, {1.f, 2.f, 3.f});
+    ASSERT_EQ(Scene.Nodes[0].Children.size(), 3u);
+    EXPECT_EQ(Scene.Nodes[0].Children[0], 1u);
+    EXPECT_EQ(Scene.Nodes[0].Children[1], 2u);
+    EXPECT_EQ(Scene.Nodes[0].Children[2], 3u);
+    EXPECT_EQ(Scene.Nodes[1].Name, "ChildMesh");
+    ExpectFloat3Near(Scene.Nodes[1].Transform.Position, {4.f, 5.f, 6.f});
+    EXPECT_EQ(Scene.Nodes[2].Name, "CameraNode");
+    ASSERT_TRUE(Scene.Nodes[2].Camera.has_value());
+    EXPECT_EQ(Scene.Nodes[2].Camera->Projection, RADIENT_CAMERA_PROJECTION_ORTHOGRAPHIC);
+    EXPECT_NEAR(Scene.Nodes[2].Camera->HorizontalAperture, 8.f, EPSILON);
+    EXPECT_NEAR(Scene.Nodes[2].Camera->VerticalAperture, 6.f, EPSILON);
+    EXPECT_EQ(Scene.Nodes[3].Name, "SkippedInstance");
+    EXPECT_EQ(Scene.Nodes[3].pMesh, nullptr);
+    ExpectFloat3Near(Scene.Nodes[3].Transform.Position, {7.f, 8.f, 9.f});
+}
+
+RADIENT_STATUS CreateExpectedTopologyMesh(RadientAssetManagerImpl&   AssetManager,
+                                          const std::vector<Uint16>& Indices,
+                                          IRadientMeshAsset**        ppMesh)
+{
+    const RefCntAutoPtr<IRadientDataBlob> pVertices = MakeTestDataBlob(TopologyPositions.data(), sizeof(TopologyPositions));
+    const RefCntAutoPtr<IRadientDataBlob> pIndices  = MakeTestDataBlob(Indices.data(), Indices.size() * sizeof(Uint16));
+    RadientVertexLayoutDescX              Layout;
+    Layout.AddBuffer().AddAttribute("POSITION", RADIENT_VERTEX_COMPONENT_TYPE_FLOAT32, 3);
+    IRadientDataBlob* const        VertexBuffer = pVertices;
+    RadientMeshPrimitiveCreateInfo Primitive;
+    Primitive.ElementCount = static_cast<Uint32>(Indices.size());
+    RadientMeshCreateInfo CI;
+    CI.VertexData.VertexLayout    = Layout;
+    CI.VertexData.ppVertexBuffers = &VertexBuffer;
+    CI.VertexData.VertexCount     = 5;
+    CI.IndexData.pIndexBuffer     = pIndices;
+    CI.IndexData.IndexType        = RADIENT_INDEX_TYPE_UINT16;
+    CI.IndexData.IndexCount       = static_cast<Uint32>(Indices.size());
+    CI.pPrimitives                = &Primitive;
+    CI.PrimitiveCount             = 1;
+    return AssetManager.CreateMesh(CI, ppMesh);
+}
+
+void ExpectTopologyMeshDesc(IRadientMeshAsset* pMesh, Uint32 VertexCount, Uint32 IndexCount)
+{
+    ASSERT_NE(pMesh, nullptr);
+    const RadientMeshAssetDesc& Desc = pMesh->GetDesc();
+    ASSERT_EQ(Desc.GeometryCount, 1u);
+    EXPECT_EQ(Desc.pGeometries[0].VertexCount, VertexCount);
+    EXPECT_EQ(Desc.pGeometries[0].IndexCount, IndexCount);
+    EXPECT_EQ(Desc.pGeometries[0].IndexType, RADIENT_INDEX_TYPE_UINT16);
+    ASSERT_EQ(Desc.PrimitiveCount, 1u);
+    EXPECT_EQ(Desc.pPrimitives[0].GeometryIndex, 0u);
+    EXPECT_EQ(Desc.pPrimitives[0].FirstElement, 0u);
+    EXPECT_EQ(Desc.pPrimitives[0].ElementCount, IndexCount);
+
+    const RadientDrawableMeshResolveResult DrawableMesh = RadientMeshAssetManager::GetDrawableMesh(pMesh, false);
+    ASSERT_EQ(DrawableMesh.Status, RADIENT_STATUS_OK);
+    ASSERT_NE(DrawableMesh.pMesh, nullptr);
+    ASSERT_EQ(DrawableMesh.pMesh->Primitives.size(), 1u);
+    EXPECT_TRUE(DrawableMesh.pMesh->Primitives[0].IsIndexed);
+    EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].FirstElement, 0u);
+    EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].ElementCount, IndexCount);
 }
 
 std::string WriteGLTFMeshWithMorphTargetsFile(const TempDirectory&          TempDir,
@@ -906,8 +1202,46 @@ RADIENT_STATUS LoadScene(RadientAssetManagerImpl&                AssetManager,
 }
 
 
-// Retained immutable sources avoid races in the ordinary test resolver's counters.
-// Only OpenAsset is gated; URI resolution and returned data remain independent.
+// Deliberately opaque identities: no basename fallback or path normalization.
+// Tests use a zero-worker pool, so all calls execute on the test thread.
+class DependencyURIResolver final : public ObjectBase<IRadientAssetResolver>
+{
+public:
+    using TBase = ObjectBase<IRadientAssetResolver>;
+    explicit DependencyURIResolver(IReferenceCounters* Counters) :
+        TBase{Counters},
+        Storage{MakeNewRCObj<TestRadientAssetResolver>()()}
+    {}
+    IMPLEMENT_QUERY_INTERFACE_IN_PLACE(IID_RadientAssetResolver, TBase)
+
+    void Add(const std::string& URI, const std::string& Base, const std::string& Resolved, std::vector<Uint8> Data)
+    {
+        Bases.emplace(URI, Base);
+        Storage->AddAsset(URI, Resolved, std::move(Data));
+    }
+    RADIENT_STATUS DILIGENT_CALL_TYPE ResolveAssetLocation(const RadientAssetResolveInfo& Info, IRadientAssetLocation** Location) override
+    {
+        const std::string URI  = Info.URI != nullptr ? Info.URI : "";
+        const std::string Base = Info.BaseURI != nullptr ? Info.BaseURI : "";
+        Requests.emplace_back(URI, Base);
+        auto It = Bases.find(URI);
+        if (It == Bases.end() || It->second != Base)
+        {
+            ADD_FAILURE() << "Unexpected dependency pair: " << URI << " relative to " << Base;
+            *Location = nullptr;
+            return RADIENT_STATUS_NOT_FOUND;
+        }
+        return Storage->ResolveAssetLocation(Info, Location);
+    }
+    RADIENT_STATUS DILIGENT_CALL_TYPE                CheckAsset(IRadientAssetLocation* Location) override { return Storage->CheckAsset(Location); }
+    RADIENT_STATUS DILIGENT_CALL_TYPE                OpenAsset(IRadientAssetLocation* Location, IRadientAssetData** Data) override { return Storage->OpenAsset(Location, Data); }
+    std::vector<std::pair<std::string, std::string>> Requests;
+
+private:
+    std::map<std::string, std::string>      Bases;
+    RefCntAutoPtr<TestRadientAssetResolver> Storage;
+};
+
 class ConcurrentTextureAssetResolver final : public ObjectBase<IRadientAssetResolver>
 {
 public:
@@ -1053,6 +1387,7 @@ TEST(RadientGLTFLoaderTest, ImporterUsesSuppliedRootAndPublicAssetServices)
     ASSERT_EQ(Scene.Meshes.size(), 1u);
     ASSERT_EQ(Scene.Nodes.size(), 1u);
     EXPECT_EQ(Scene.Nodes[0].Name, "Imported triangle");
+    EXPECT_EQ(Scene.Meshes[0]->GetName(), nullptr);
     EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
     EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_PENDING);
     Context = {};
@@ -1070,6 +1405,87 @@ TEST(RadientGLTFLoaderTest, ImporterUsesSuppliedRootAndPublicAssetServices)
     EXPECT_EQ(Desc.pPrimitives[0].pMaterial, pDefaultMaterial.RawPtr());
     EXPECT_EQ(WeakRoot.Lock(), nullptr);
     pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, DecodesDependencyPathsAndPreservesResolvedDocumentBase)
+{
+    TempDirectory                             Directory{"RadientGLTFColonReferences"};
+    const std::string                         OpaqueSourceURI = "store:opaque-document?directory=not/a/path#scene.gltf";
+    const std::pair<const char*, const char*> References[]    = {
+        {"../mesh%20+%2520data.bin", "../mesh +%20data.bin"},
+        {"https://cdn.example.com/data/mesh.bin?version=2#part", "https://cdn.example.com/data/mesh.bin?version=2#part"},
+        {"/shared/mesh.bin", "/shared/mesh.bin"},
+        {"//cdn.example.com/shared/mesh.bin", "//cdn.example.com/shared/mesh.bin"},
+        {"package:mesh%2Fdata", "package:mesh/data"},
+        {"./unchanged/../mesh.bin", "./unchanged/../mesh.bin"},
+        {"image%3Ared.png", "./image:red.png"},
+        {"folder%3Ared/image.png", "./folder:red/image.png"},
+        {"C%3Adata.bin", "./C:data.bin"},
+        {OpaqueSourceURI.c_str(), OpaqueSourceURI.c_str()}};
+    for (const auto& Pair : References)
+    {
+        const char*       Reference = Pair.first;
+        const bool        ColonFile = std::strstr(Reference, "%3A") != nullptr;
+        const std::string SourceURI = ColonFile ? Directory.Get() + "/document.gltf" : OpaqueSourceURI;
+        SCOPED_TRACE(Reference);
+        const std::string ImageURI         = std::string{Reference} + ".png";
+        const std::string DecodedReference = Pair.second;
+        const std::string DecodedImage     = DecodedReference + ".png";
+        const std::string Source =
+            std::string{R"({"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],
+            "nodes":[{"mesh":0}],"buffers":[{"uri":")"} +
+            Reference + R"(","byteLength":36}],
+            "bufferViews":[{"buffer":0,"byteLength":36}],
+            "accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3","min":[0,0,0],"max":[1,1,0]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],
+            "images":[{"uri":")" +
+            ImageURI + R"("}],"textures":[{"source":0}]})";
+        std::vector<Uint8> Buffer;
+        AppendBytes(Buffer, TrianglePositions);
+        RefCntAutoPtr<DependencyURIResolver> Resolver{MakeNewRCObj<DependencyURIResolver>()()};
+        Resolver->Add("input.gltf", "", SourceURI, {Source.begin(), Source.end()});
+        Resolver->Add(DecodedReference, SourceURI, "resolved:buffer", std::move(Buffer));
+        Resolver->Add(DecodedImage, SourceURI, "resolved:image", {TransparentPng.begin(), TransparentPng.end()});
+        RefCntAutoPtr<IRadientAssetData> Root;
+        ASSERT_EQ(OpenAsset(Resolver, {"input.gltf"}, &Root), RADIENT_STATUS_OK);
+        auto                                 Pool     = CreateThreadPool(ThreadPoolCreateInfo{0});
+        auto                                 Manager  = CreateLoaderAssetManager(Pool, Resolver);
+        auto                                 Services = Manager->CreateMeshImportServices();
+        RefCntAutoPtr<IRadientMaterialAsset> Material;
+        ASSERT_EQ(CreateStandardMaterialAsset(*Manager, {}, &Material), RADIENT_STATUS_OK);
+        RadientSceneAssetImportContext Context;
+        Context.pSourceData         = Root;
+        Context.pAssetResolver      = Resolver;
+        Context.pAssetManager       = Manager;
+        Context.pMeshImportServices = Services;
+        Context.pDefaultMaterial    = Material;
+        RadientImport::ImportedDocument Scene;
+        ASSERT_EQ(CreateRadientGLTFSceneAssetImporter()->Import(Context, Scene), RADIENT_STATUS_OK);
+        ASSERT_EQ(Scene.Meshes.size(), 1u);
+        ASSERT_EQ(Scene.Textures.size(), 1u);
+        ProcessQueuedTasks(*Pool);
+        EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+        EXPECT_EQ(RadientTextureAssetManager::GetLoadStatus(Scene.Textures[0]), RADIENT_STATUS_OK);
+        EXPECT_EQ(Scene.Meshes[0]->GetDesc().pGeometries[0].VertexCount, 3u);
+        EXPECT_EQ(Scene.Textures[0]->GetDesc().Width, 1u);
+        if (ColonFile)
+        {
+            // The importer preserves an explicit relative path. Check the actual
+            // filesystem resolver on every platform, including Windows where the
+            // colon-containing file cannot be created (it could name an ADS).
+            auto Filesystem = CreateDefaultRadientAssetResolver();
+            for (const auto& Path : {DecodedReference, DecodedImage})
+            {
+                RefCntAutoPtr<IRadientAssetLocation> Location;
+                ASSERT_EQ(Filesystem->ResolveAssetLocation({Path.c_str(), SourceURI.c_str()}, &Location), RADIENT_STATUS_OK);
+                EXPECT_EQ(Location->GetLocation(), FileSystem::SimplifyPath((Directory.Get() + "/" + Path.substr(2)).c_str()));
+            }
+            EXPECT_STREQ(Scene.Textures[0]->GetReference().URI, DecodedImage.c_str());
+        }
+        EXPECT_NE(std::find(Resolver->Requests.begin(), Resolver->Requests.end(), std::make_pair(DecodedReference, SourceURI)), Resolver->Requests.end());
+        EXPECT_NE(std::find(Resolver->Requests.begin(), Resolver->Requests.end(), std::make_pair(DecodedImage, SourceURI)), Resolver->Requests.end());
+        Pool->StopThreads();
+    }
 }
 
 TEST(RadientGLTFLoaderTest, LoadTexturesCreatesTextureAssetFromExternalImageURI)
@@ -1182,10 +1598,8 @@ TEST(RadientGLTFLoaderTest, LoadTexturesUsesAssetResolverForExternalImageURI)
     ProcessQueuedTasks(*pThreadPool);
     EXPECT_EQ(pResolver->GetStats().ResolveLocationCount, 1u);
     EXPECT_EQ(pResolver->GetStats().OpenCount, 1u);
-    EXPECT_NE(pResolver->GetStats().LastURI.find("external.png"), std::string::npos);
-    // Document returns an external image URI already resolved relative to the GLTF.
-    // Passing the GLTF URI as a base again would prepend its directory twice.
-    EXPECT_TRUE(pResolver->GetStats().LastBaseURI.empty());
+    EXPECT_EQ(pResolver->GetStats().LastURI, "external.png");
+    EXPECT_EQ(pResolver->GetStats().LastBaseURI, GLTFPath);
     EXPECT_EQ(RadientTextureAssetManager::GetLoadStatus(Textures[0]), RADIENT_STATUS_OK);
     EXPECT_EQ(RadientTextureAssetManager::GetGPUResourceStatus(Textures[0]), RADIENT_STATUS_NO_GPU_DATA);
     pThreadPool->StopThreads();
@@ -1282,9 +1696,8 @@ TEST(RadientGLTFLoaderTest, LoadTexturesDoesNotResolveExternalImageURITwice)
     std::shared_ptr<GLTF::Document> pDocument = std::make_shared<GLTF::Document>(DocumentLoadInfo);
 
     GLTF::TextureSourceInfo Source;
-    ASSERT_TRUE(pDocument->GetTextureSourceInfo(0, Source));
-    EXPECT_TRUE(Source.URI == "Models/Box/external.png" ||
-                Source.URI == "Models\\Box\\external.png");
+    ASSERT_TRUE(pDocument->GetTextureSourceInfo(0, Source, false));
+    EXPECT_EQ(Source.URI, "external.png");
 
     RefCntAutoPtr<TestRadientAssetResolver> pResolver{MakeNewRCObj<TestRadientAssetResolver>()()};
     pResolver->AddAsset(Source.URI,
@@ -1307,7 +1720,7 @@ TEST(RadientGLTFLoaderTest, LoadTexturesDoesNotResolveExternalImageURITwice)
     ProcessQueuedTasks(*pThreadPool);
 
     EXPECT_EQ(pResolver->GetStats().LastURI, Source.URI);
-    EXPECT_TRUE(pResolver->GetStats().LastBaseURI.empty());
+    EXPECT_EQ(pResolver->GetStats().LastBaseURI, GLTFPath);
     EXPECT_EQ(RadientTextureAssetManager::GetLoadStatus(Textures[0]), RADIENT_STATUS_OK);
     pThreadPool->StopThreads();
 }
@@ -1649,6 +2062,8 @@ TEST(RadientGLTFLoaderTest, LoadSceneAssignsDefaultMaterialToUnassignedPrimitive
                         Scene,
                         pDefaultMaterial),
               RADIENT_STATUS_OK);
+    ASSERT_EQ(Scene.Materials.size(), 1u);
+    EXPECT_EQ(Scene.Materials[0], pDefaultMaterial);
     ASSERT_EQ(Scene.Meshes.size(), 1u);
     ASSERT_NE(Scene.Meshes[0], nullptr);
 
@@ -1761,6 +2176,141 @@ TEST(RadientGLTFLoaderTest, LoadSceneExtractsSceneGraphComponents)
     pThreadPool->StopThreads();
 }
 
+TEST(RadientGLTFLoaderTest, LoadSceneRejectsInvalidSceneRoots)
+{
+    RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory TempDir{"RadientGLTFLoaderTest"};
+    for (int RootIndex : {-1, 1, 99})
+    {
+        SCOPED_TRACE(RootIndex);
+        // Parsing accepts these root references. Check a non-default scene too,
+        // since the importer loads every declared scene, not only the default.
+        for (int SceneIndex : {0, 1})
+        {
+            SCOPED_TRACE(SceneIndex);
+            std::ostringstream GLTF;
+            GLTF << R"GLTF({
+                "asset": {"version": "2.0"},
+                "scene": 0,
+                "nodes": [{}],
+                "scenes": [)GLTF";
+            if (SceneIndex == 1)
+                GLTF << R"GLTF({"nodes": [0]},)GLTF";
+            GLTF << R"GLTF({"nodes": [)GLTF" << RootIndex << "]}]}";
+            const std::string                     GLTFPath  = WriteGLTFFile(TempDir, "invalid_scene_root.gltf", GLTF.str().c_str());
+            const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+            ASSERT_NE(pDocument, nullptr);
+
+            RadientImport::ImportedDocument Scene;
+            EXPECT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_INVALID_DATA);
+            EXPECT_TRUE(Scene.Nodes.empty());
+            EXPECT_TRUE(Scene.Meshes.empty());
+        }
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneDoesNotScheduleUnreachableGeometry)
+{
+    RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory                         TempDir{"RadientGLTFLoaderTest"};
+    const std::string                     GLTFPath  = WriteGLTFMeshFile(TempDir, false, true, R"GLTF(
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "Root"}, {"name": "Orphan", "mesh": 0}])GLTF");
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+
+    // The orphan references valid geometry. A zero-worker pool exposes any
+    // unnecessary vertex/index tasks even though no mesh is published.
+    ProcessQueuedTasks(*pThreadPool);
+    ASSERT_EQ(pThreadPool->GetQueueSize(), 0u);
+    RadientImport::ImportedDocument Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+    EXPECT_TRUE(Scene.Meshes.empty());
+    ASSERT_EQ(Scene.Nodes.size(), 1u);
+    EXPECT_EQ(Scene.Nodes[0].Name, "Root");
+    ASSERT_EQ(Scene.Scenes.size(), 1u);
+    ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+    EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+
+    ProcessQueuedTasks(*pThreadPool);
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneSharesRootGeometryAcrossScenes)
+{
+    RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory                         TempDir{"RadientGLTFLoaderTest"};
+    const std::string                     GLTFPath  = WriteGLTFMeshFile(TempDir, false, true, R"GLTF(
+        "scene": 1,
+        "scenes": [{"name": "First", "nodes": [0]}, {"name": "Second", "nodes": [0]}],
+        "nodes": [{"name": "SharedTriangle", "mesh": 0}])GLTF");
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+
+    // Both scenes must use the same imported node and mesh.
+    RadientImport::ImportedDocument Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    EXPECT_EQ(Scene.DefaultSceneId, 1u);
+    ASSERT_EQ(Scene.Scenes.size(), 2u);
+    EXPECT_EQ(Scene.Scenes[0].Name, "First");
+    EXPECT_EQ(Scene.Scenes[1].Name, "Second");
+    ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+    ASSERT_EQ(Scene.Scenes[1].RootNodes.size(), 1u);
+    EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+    EXPECT_EQ(Scene.Scenes[1].RootNodes[0], 0u);
+    ASSERT_EQ(Scene.Nodes.size(), 1u);
+    ASSERT_EQ(Scene.Meshes.size(), 1u);
+    ASSERT_NE(Scene.Meshes[0], nullptr);
+    EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
+
+    ProcessQueuedTasks(*pThreadPool);
+    EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneLoadsNodesWhenScenesAreAbsent)
+{
+    RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory                         TempDir{"RadientGLTFLoaderTest"};
+    const std::string                     GLTFPath  = WriteGLTFMeshFile(TempDir, false, true, R"GLTF(
+        "nodes": [{"name": "Triangle", "mesh": 0}])GLTF");
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+
+    // Preserve the existing synthesized scene containing all nodes.
+    RadientImport::ImportedDocument Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    ASSERT_EQ(Scene.Scenes.size(), 1u);
+    EXPECT_EQ(Scene.DefaultSceneId, 0u);
+    ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+    EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+    ASSERT_EQ(Scene.Nodes.size(), 1u);
+    EXPECT_EQ(Scene.Nodes[0].Name, "Triangle");
+    ASSERT_EQ(Scene.Meshes.size(), 1u);
+    ASSERT_NE(Scene.Meshes[0], nullptr);
+    EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
+
+    ProcessQueuedTasks(*pThreadPool);
+    EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+    pThreadPool->StopThreads();
+}
+
 TEST(RadientGLTFLoaderTest, LoadSceneCreatesMeshAsset)
 {
     RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
@@ -1818,6 +2368,11 @@ TEST(RadientGLTFLoaderTest, LoadScenePreservesNonIndexedPrimitives)
     TempDirectory                   TempDir{"RadientGLTFLoaderTest"};
     const std::string               GLTFPath  = WriteGLTFMeshFile(TempDir, false, false);
     std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+
+    // Stale but well-formed extrema must not shrink the full non-indexed draw.
+    tinygltf::Model& Model          = const_cast<tinygltf::Model&>(pDocument->GetModel());
+    Model.accessors[0].maxValues[0] = 0.5;
+
     RadientImport::ImportedDocument Scene;
     ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
     ASSERT_EQ(Scene.Meshes.size(), 1u);
@@ -1839,6 +2394,9 @@ TEST(RadientGLTFLoaderTest, LoadScenePreservesNonIndexedPrimitives)
     EXPECT_EQ(Desc.pGeometries[0].IndexType, RADIENT_INDEX_TYPE_NONE);
     EXPECT_EQ(Desc.pGeometries[0].IndexCount, 0u);
     ASSERT_EQ(Desc.PrimitiveCount, 1u);
+    const RadientBounds Expected{{0, 0, 0}, {1, 1, 0}};
+    EXPECT_EQ(Desc.LocalBounds, Expected);
+    EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, Expected);
     EXPECT_EQ(Desc.pPrimitives[0].FirstElement, 0u);
     EXPECT_EQ(Desc.pPrimitives[0].ElementCount, 3u);
 
@@ -1850,6 +2408,621 @@ TEST(RadientGLTFLoaderTest, LoadScenePreservesNonIndexedPrimitives)
     EXPECT_FALSE(DrawableMesh.pMesh->Primitives[0].IsIndexed);
     EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].FirstElement, 0u);
     EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].ElementCount, 3u);
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, IndexedStripsAndFansUseModeSpecificIndexData)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory                       TempDir{"RadientGLTFLoaderTest"};
+    const std::string                   GLTFPath  = WriteGLTFTopologyMeshesFile(TempDir, {{5, 0, true}, {6, 0, true}, {5, 0, true}, {6, 0, true}});
+    std::shared_ptr<GLTF::Document>     pDocument = LoadMetadataOnlyDocument(GLTFPath);
+    const std::weak_ptr<GLTF::Document> WeakDocument{pDocument};
+    RadientImport::ImportedDocument     Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    ASSERT_EQ(Scene.Meshes.size(), 4u);
+
+    // The same source accessor expands differently for each mode. Queued loads
+    // must retain their converted bytes after all importer-local owners leave.
+    pDocument.reset();
+    EXPECT_FALSE(WeakDocument.expired());
+    EXPECT_GT(pThreadPool->GetQueueSize(), 0u);
+    ProcessQueuedTasks(*pThreadPool);
+    EXPECT_TRUE(WeakDocument.expired());
+
+    std::array<RefCntAutoPtr<IRadientMeshAsset>, 2> ExpectedMeshes;
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {4, 1, 3, 3, 1, 0, 3, 0, 2}, &ExpectedMeshes[0]), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {4, 1, 3, 4, 3, 0, 4, 0, 2}, &ExpectedMeshes[1]), RADIENT_STATUS_PENDING);
+    ProcessQueuedTasks(*pThreadPool);
+
+    for (Uint32 MeshIndex = 0; MeshIndex < Scene.Meshes.size(); ++MeshIndex)
+    {
+        SCOPED_TRACE(MeshIndex);
+        ASSERT_NE(Scene.Meshes[MeshIndex], nullptr);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[MeshIndex]), RADIENT_STATUS_OK);
+        ExpectTopologyMeshDesc(Scene.Meshes[MeshIndex], 5, 9);
+        const MeshIndexDataPayloadImpl* pIndexPayload = RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[MeshIndex], 0);
+        ASSERT_NE(pIndexPayload, nullptr);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(ExpectedMeshes[MeshIndex % 2]), RADIENT_STATUS_OK);
+        EXPECT_EQ(pIndexPayload, RadientMeshAssetManager::GetMeshIndexDataPayload(ExpectedMeshes[MeshIndex % 2], 0));
+        EXPECT_EQ(RadientMeshAssetManager::GetMeshVertexDataPayload(Scene.Meshes[MeshIndex], 0),
+                  RadientMeshAssetManager::GetMeshVertexDataPayload(Scene.Meshes[0], 0));
+    }
+    EXPECT_NE(RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[0], 0),
+              RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[1], 0));
+    EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[0]),
+              RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[2]));
+    EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[1]),
+              RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[3]));
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, NonIndexedStripsAndFansShareGeneratedIndicesByModeAndVertexCount)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+
+    TempDirectory                   TempDir{"RadientGLTFLoaderTest"};
+    const std::string               GLTFPath  = WriteGLTFTopologyMeshesFile(TempDir, {{5, 0, false}, {6, 0, false}, {5, 1, false}, {6, 1, false}, {5, 2, false}, {6, 2, false}});
+    std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+    RadientImport::ImportedDocument Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    ASSERT_EQ(Scene.Meshes.size(), 6u);
+    pDocument.reset();
+    EXPECT_GT(pThreadPool->GetQueueSize(), 0u);
+    ProcessQueuedTasks(*pThreadPool);
+
+    std::array<RefCntAutoPtr<IRadientMeshAsset>, 4> ExpectedMeshes;
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {0, 1, 2, 2, 1, 3, 2, 3, 4}, &ExpectedMeshes[0]), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {0, 1, 2, 0, 2, 3, 0, 3, 4}, &ExpectedMeshes[1]), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {0, 1, 2, 2, 1, 3}, &ExpectedMeshes[2]), RADIENT_STATUS_PENDING);
+    ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, {0, 1, 2, 0, 2, 3}, &ExpectedMeshes[3]), RADIENT_STATUS_PENDING);
+    ProcessQueuedTasks(*pThreadPool);
+
+    const std::array<Uint32, 6> ExpectedMeshIndices{0, 1, 0, 1, 2, 3};
+    for (Uint32 MeshIndex = 0; MeshIndex < Scene.Meshes.size(); ++MeshIndex)
+    {
+        SCOPED_TRACE(MeshIndex);
+        ASSERT_NE(Scene.Meshes[MeshIndex], nullptr);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[MeshIndex]), RADIENT_STATUS_OK);
+        ExpectTopologyMeshDesc(Scene.Meshes[MeshIndex], MeshIndex < 4 ? 5 : 4, MeshIndex < 4 ? 9 : 6);
+        const MeshIndexDataPayloadImpl* pIndexPayload = RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[MeshIndex], 0);
+        ASSERT_NE(pIndexPayload, nullptr);
+        IRadientMeshAsset* const pExpected = ExpectedMeshes[ExpectedMeshIndices[MeshIndex]];
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(pExpected), RADIENT_STATUS_OK);
+        EXPECT_EQ(pIndexPayload, RadientMeshAssetManager::GetMeshIndexDataPayload(pExpected, 0));
+    }
+    // Different POSITION accessors may share generated indices, while the
+    // source mode and vertex count must both distinguish their index streams.
+    EXPECT_NE(RadientMeshAssetManager::GetMeshVertexDataPayload(Scene.Meshes[0], 0),
+              RadientMeshAssetManager::GetMeshVertexDataPayload(Scene.Meshes[2], 0));
+    EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[0]),
+              RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[2]));
+    EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[1]),
+              RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[3]));
+    EXPECT_NE(RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[0], 0),
+              RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[1], 0));
+    EXPECT_NE(RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[0], 0),
+              RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[4], 0));
+    EXPECT_NE(RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[1], 0),
+              RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[5], 0));
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneSkipsUnsupportedAndInvalidModesWithoutSchedulingGeometry)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory TempDir{"RadientGLTFLoaderTest"};
+    ProcessQueuedTasks(*pThreadPool);
+
+    for (int Mode : {0, 1, 2, 3, -1, 7})
+    {
+        SCOPED_TRACE(Mode);
+        for (bool Indexed : {false, true})
+        {
+            SCOPED_TRACE(Indexed);
+            const std::string                     GLTFPath  = WriteGLTFTopologyMeshesFile(TempDir, {{Mode, 0, Indexed}});
+            const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+            RadientImport::ImportedDocument       Scene;
+            ScopedTopologyWarningCapture          Warnings;
+            ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+            EXPECT_EQ(Warnings.WarningCount, 1u);
+            EXPECT_TRUE(Scene.Meshes.empty());
+            ASSERT_EQ(Scene.Nodes.size(), 1u);
+            EXPECT_EQ(Scene.Nodes[0].pMesh, nullptr);
+            ASSERT_EQ(Scene.Scenes.size(), 1u);
+            ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+            EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+            EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+        }
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadScenePreservesSupportedPrimitivesBesideSkippedPrimitives)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory                   TempDir{"RadientGLTFLoaderTest"};
+    const std::string               GLTFPath  = WriteGLTFMixedTopologyFile(TempDir, true);
+    std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+    RadientImport::ImportedDocument Scene;
+    ScopedTopologyWarningCapture    Warnings;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    EXPECT_EQ(Warnings.WarningCount, 36u);
+    ExpectTopologySceneHierarchy(Scene);
+    ASSERT_EQ(Scene.Nodes.size(), 4u);
+    IRadientMeshAsset* const pMesh = Scene.Nodes[1].pMesh;
+    ASSERT_NE(pMesh, nullptr);
+
+    pDocument.reset();
+    ProcessQueuedTasks(*pThreadPool);
+    ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(pMesh), RADIENT_STATUS_OK);
+    const RadientMeshAssetDesc& Desc = pMesh->GetDesc();
+    ASSERT_EQ(Desc.PrimitiveCount, 3u);
+    ASSERT_GT(Desc.GeometryCount, 0u);
+    for (Uint32 PrimitiveIndex = 0; PrimitiveIndex < Desc.PrimitiveCount; ++PrimitiveIndex)
+    {
+        SCOPED_TRACE(PrimitiveIndex);
+        EXPECT_EQ(Desc.pPrimitives[PrimitiveIndex].FirstElement, 0u);
+        EXPECT_EQ(Desc.pPrimitives[PrimitiveIndex].ElementCount, 3u);
+        ASSERT_LT(Desc.pPrimitives[PrimitiveIndex].GeometryIndex, Desc.GeometryCount);
+        const RadientMeshGeometryDesc& Geometry = Desc.pGeometries[Desc.pPrimitives[PrimitiveIndex].GeometryIndex];
+        EXPECT_EQ(Geometry.VertexCount, 3u);
+        EXPECT_EQ(Geometry.IndexCount, 3u);
+        EXPECT_EQ(Geometry.IndexType, RADIENT_INDEX_TYPE_UINT16);
+    }
+    Uint32 MeshAssetCount = 0;
+    for (const RefCntAutoPtr<IRadientMeshAsset>& pSceneMesh : Scene.Meshes)
+    {
+        if (pSceneMesh != nullptr)
+        {
+            ++MeshAssetCount;
+            EXPECT_EQ(pSceneMesh, pMesh);
+        }
+    }
+    EXPECT_EQ(MeshAssetCount, 1u);
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadScenePreservesHierarchyAndCameraWhenAllPrimitivesAreSkipped)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory                         TempDir{"RadientGLTFLoaderTest"};
+    const std::string                     GLTFPath  = WriteGLTFMixedTopologyFile(TempDir, false);
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+    ProcessQueuedTasks(*pThreadPool);
+    RadientImport::ImportedDocument Scene;
+    ScopedTopologyWarningCapture    Warnings;
+    ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    EXPECT_EQ(Warnings.WarningCount, 36u);
+    EXPECT_TRUE(Scene.Meshes.empty());
+    ExpectTopologySceneHierarchy(Scene);
+    ASSERT_EQ(Scene.Nodes.size(), 4u);
+    EXPECT_EQ(Scene.Nodes[1].pMesh, nullptr);
+    EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+    pThreadPool->StopThreads();
+}
+
+// Shared draws may reuse bounds across meshes and topologies. Changing either
+// accessor or the number of source elements drawn must select a different box.
+TEST(RadientGLTFLoaderTest, SharedGeometryBoundsRespectAccessorsAndDrawnElementCount)
+{
+    const RefCntAutoPtr<IThreadPool>             pThreadPool   = CreateThreadPool(ThreadPoolCreateInfo{0});
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    TempDirectory                                TempDir{"RadientGLTFLoaderTest"};
+
+    const std::vector<TopologyMesh> Meshes{
+        {TINYGLTF_MODE_TRIANGLES, 0, true},
+        {TINYGLTF_MODE_TRIANGLE_STRIP, 0, true},
+        {TINYGLTF_MODE_TRIANGLE_FAN, 0, true},
+        {TINYGLTF_MODE_TRIANGLES, 1, true},
+        {TINYGLTF_MODE_TRIANGLES, 0, true},
+        {TINYGLTF_MODE_TRIANGLES, 0, true},
+    };
+    const std::string                     Path      = WriteGLTFTopologyMeshesFile(TempDir, Meshes);
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(Path);
+    tinygltf::Model&                      Model     = const_cast<tinygltf::Model&>(pDocument->GetModel());
+
+    // Lists draw the first triangle. The strip and fan also reach vertex 4.
+    // Give mesh 4 a separate index accessor drawing the last three vertices.
+    Model.bufferViews[2].byteOffset = AppendBytes(Model.buffers[0].data, std::array<Uint16, 5>{0, 1, 2, 3, 4});
+    tinygltf::Accessor Tail         = Model.accessors[3];
+    Tail.byteOffset                 = 2 * sizeof(Uint16);
+    Tail.count                      = 3;
+    Model.accessors.push_back(Tail);
+    Model.meshes[4].primitives[0].indices = 4;
+
+    RadientImport::ImportedDocument Scene;
+    ASSERT_EQ(LoadScene(*pAssetManager, Path, pDocument, {}, Scene), RADIENT_STATUS_OK);
+    ProcessQueuedTasks(*pThreadPool);
+    const RadientBounds Expected[] = {
+        {{0, 0, 0}, {1, 1, 0}}, // List
+        {{0, 0, 0}, {1, 2, 0}}, // Strip
+        {{0, 0, 0}, {1, 2, 0}}, // Fan
+        {{0, 0, 0}, {2, 2, 0}}, // Scaled positions
+        {{0, 1, 0}, {1, 2, 0}}, // Shifted indices
+        {{0, 0, 0}, {1, 1, 0}}, // Original list
+    };
+    ASSERT_EQ(Scene.Meshes.size(), std::size(Expected));
+    for (size_t i = 0; i < Scene.Meshes.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[i]), RADIENT_STATUS_OK);
+        const RadientMeshAssetDesc& Desc = Scene.Meshes[i]->GetDesc();
+        ASSERT_EQ(Desc.PrimitiveCount, 1u);
+        EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, Expected[i]);
+        EXPECT_EQ(Desc.LocalBounds, Expected[i]);
+    }
+    pThreadPool->StopThreads();
+}
+
+// With missing or inverted accessor bounds, only primitives drawing the
+// bad position should be skipped, regardless of draw order.
+TEST(RadientGLTFLoaderTest, KeepsValidDrawsSharingNonFinitePositions)
+{
+    const RefCntAutoPtr<IThreadPool>             pThreadPool   = CreateThreadPool(ThreadPoolCreateInfo{0});
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    TempDirectory                                TempDir{"RadientGLTFLoaderTest"};
+    const std::string                            Path = WriteGLTFTopologyMeshesFile(TempDir, {{TINYGLTF_MODE_TRIANGLES, 0, true}}, 4);
+
+    for (bool InvalidFirst : {false, true})
+    {
+        SCOPED_TRACE(InvalidFirst);
+        std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(Path);
+        tinygltf::Model&                Model     = const_cast<tinygltf::Model&>(pDocument->GetModel());
+        tinygltf::Accessor&             Positions = Model.accessors[0];
+        if (InvalidFirst)
+        {
+            Positions.minValues.clear();
+            Positions.maxValues.clear();
+        }
+        else
+        {
+            Positions.minValues[0] = 10;
+        }
+
+        // The first triangle and the non-indexed triangle list omit vertex 3.
+        // The shifted index range and the full strip both need it.
+        const float Bad = InvalidFirst ? std::numeric_limits<float>::quiet_NaN() : std::numeric_limits<float>::infinity();
+        std::memcpy(Model.buffers[0].data.data() + Model.bufferViews[0].byteOffset + 3 * sizeof(float3), &Bad, sizeof(Bad));
+        Model.accessors[3].count   = 3;
+        tinygltf::Accessor Shifted = Model.accessors[3];
+        Shifted.byteOffset         = sizeof(Uint16);
+        Model.accessors.push_back(Shifted);
+        const tinygltf::Primitive Indexed        = Model.meshes[0].primitives[0];
+        tinygltf::Primitive       InvalidIndexed = Indexed;
+        InvalidIndexed.indices                   = 4;
+        tinygltf::Primitive NonIndexed           = Indexed;
+        NonIndexed.indices                       = -1;
+        tinygltf::Primitive Strip                = NonIndexed;
+        Strip.mode                               = TINYGLTF_MODE_TRIANGLE_STRIP;
+        Model.meshes[0].primitives               = {Indexed, NonIndexed, InvalidIndexed, Strip, InvalidIndexed};
+        if (InvalidFirst)
+        {
+            std::reverse(Model.meshes[0].primitives.begin(), Model.meshes[0].primitives.end());
+        }
+
+        RadientImport::ImportedDocument Scene;
+        ScopedTopologyWarningCapture    Warnings;
+        ASSERT_EQ(LoadScene(*pAssetManager, Path, pDocument, {}, Scene), RADIENT_STATUS_OK);
+        // The repeated invalid range must still produce a warning for each draw.
+        EXPECT_EQ(Warnings.WarningCount, 4u); // One incomplete triangle and three skipped draws.
+        pDocument.reset();
+        ProcessQueuedTasks(*pThreadPool);
+        ASSERT_EQ(Scene.Meshes.size(), 1u);
+        ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+        const RadientMeshAssetDesc& Desc = Scene.Meshes[0]->GetDesc();
+        ASSERT_EQ(Desc.PrimitiveCount, 2u);
+        const RadientBounds Expected{{0, 0, 0}, {1, 1, 0}};
+        EXPECT_EQ(Desc.LocalBounds, Expected);
+        EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, Expected);
+        EXPECT_EQ(Desc.pPrimitives[1].LocalBounds, Expected);
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneIgnoresIncompleteTriangleListTail)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory TempDir{"RadientGLTFLoaderTest"};
+
+    for (Uint32 ElementCount : {4u, 5u})
+    {
+        SCOPED_TRACE(ElementCount);
+        for (bool Indexed : {false, true})
+        {
+            SCOPED_TRACE(Indexed);
+            const std::string                   GLTFPath  = WriteGLTFTopologyMeshesFile(TempDir, {{4, 0, Indexed}}, ElementCount);
+            std::shared_ptr<GLTF::Document>     pDocument = LoadMetadataOnlyDocument(GLTFPath);
+            const std::weak_ptr<GLTF::Document> WeakDocument{pDocument};
+            RadientImport::ImportedDocument     Scene;
+            ScopedTopologyWarningCapture        Warnings;
+            ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+            EXPECT_EQ(Warnings.WarningCount, 1u);
+            ASSERT_EQ(Scene.Meshes.size(), 1u);
+            ASSERT_NE(Scene.Meshes[0], nullptr);
+            ASSERT_EQ(Scene.Nodes.size(), 1u);
+            EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
+
+            pDocument.reset();
+            EXPECT_FALSE(WeakDocument.expired());
+            EXPECT_GT(pThreadPool->GetQueueSize(), 0u);
+            ProcessQueuedTasks(*pThreadPool);
+            EXPECT_TRUE(WeakDocument.expired());
+            ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+
+            const RadientMeshAssetDesc& Desc = Scene.Meshes[0]->GetDesc();
+            ASSERT_EQ(Desc.GeometryCount, 1u);
+            EXPECT_EQ(Desc.pGeometries[0].VertexCount, ElementCount);
+            EXPECT_EQ(Desc.pGeometries[0].IndexType, Indexed ? RADIENT_INDEX_TYPE_UINT16 : RADIENT_INDEX_TYPE_NONE);
+            EXPECT_EQ(Desc.pGeometries[0].IndexCount, Indexed ? 3u : 0u);
+            ASSERT_EQ(Desc.PrimitiveCount, 1u);
+            // Only the indexed five-element case draws vertex 4, at y = 2.
+            const RadientBounds ExpectedBounds{{0, 0, 0}, {1.f, Indexed && ElementCount == 5 ? 2.f : 1.f, 0.f}};
+            EXPECT_EQ(Desc.pPrimitives[0].LocalBounds, ExpectedBounds);
+            EXPECT_EQ(Desc.LocalBounds, ExpectedBounds);
+            EXPECT_EQ(Desc.pPrimitives[0].FirstElement, 0u);
+            EXPECT_EQ(Desc.pPrimitives[0].ElementCount, 3u);
+
+            const RadientDrawableMeshResolveResult DrawableMesh =
+                RadientMeshAssetManager::GetDrawableMesh(Scene.Meshes[0], false);
+            ASSERT_EQ(DrawableMesh.Status, RADIENT_STATUS_OK);
+            ASSERT_NE(DrawableMesh.pMesh, nullptr);
+            ASSERT_EQ(DrawableMesh.pMesh->Primitives.size(), 1u);
+            EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].IsIndexed, Indexed);
+            EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].FirstElement, 0u);
+            EXPECT_EQ(DrawableMesh.pMesh->Primitives[0].ElementCount, 3u);
+
+            if (Indexed)
+            {
+                // The helper uses different source sequences for four and five
+                // elements; only their first complete triangle may be retained.
+                const std::vector<Uint16> ExpectedIndices = ElementCount == 4 ?
+                    std::vector<Uint16>{0, 1, 2} :
+                    std::vector<Uint16>{4, 1, 3};
+
+                RefCntAutoPtr<IRadientMeshAsset> pExpectedMesh;
+                ASSERT_EQ(CreateExpectedTopologyMesh(*pAssetManager, ExpectedIndices, &pExpectedMesh), RADIENT_STATUS_PENDING);
+                ProcessQueuedTasks(*pThreadPool);
+                ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(pExpectedMesh), RADIENT_STATUS_OK);
+                const MeshIndexDataPayloadImpl* pIndexPayload = RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[0], 0);
+                ASSERT_NE(pIndexPayload, nullptr);
+                EXPECT_EQ(pIndexPayload, RadientMeshAssetManager::GetMeshIndexDataPayload(pExpectedMesh, 0));
+            }
+            else
+            {
+                EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexData(Scene.Meshes[0]), nullptr);
+                EXPECT_EQ(RadientMeshAssetManager::GetMeshIndexDataPayload(Scene.Meshes[0], 0), nullptr);
+            }
+        }
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneSkipsInvalidTopologyCountsWithoutSchedulingGeometry)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory TempDir{"RadientGLTFLoaderTest"};
+    ProcessQueuedTasks(*pThreadPool);
+
+    for (int Mode : {4, 5, 6})
+    {
+        SCOPED_TRACE(Mode);
+        for (bool Indexed : {false, true})
+        {
+            SCOPED_TRACE(Indexed);
+            const Uint32                          ElementCount = 2;
+            const std::string                     GLTFPath     = WriteGLTFTopologyMeshesFile(TempDir, {{Mode, 0, Indexed}}, ElementCount);
+            const std::shared_ptr<GLTF::Document> pDocument    = LoadMetadataOnlyDocument(GLTFPath);
+            RadientImport::ImportedDocument       Scene;
+            ScopedTopologyWarningCapture          Warnings;
+            ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+            EXPECT_EQ(Warnings.WarningCount, 1u);
+            EXPECT_TRUE(Scene.Meshes.empty());
+            ASSERT_EQ(Scene.Nodes.size(), 1u);
+            EXPECT_EQ(Scene.Nodes[0].pMesh, nullptr);
+            ASSERT_EQ(Scene.Scenes.size(), 1u);
+            ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+            EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+            EXPECT_EQ(pThreadPool->GetQueueSize(), 0u);
+        }
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadSceneRecoversFromMalformedPrimitiveData)
+{
+    struct MalformedPrimitiveCase
+    {
+        const char* Name;
+        void (*Corrupt)(tinygltf::Model&, tinygltf::Primitive&);
+    };
+    const MalformedPrimitiveCase Cases[]{
+        {"POSITION accessor out of range", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.attributes["POSITION"] = 999;
+         }},
+        {"negative POSITION accessor", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.attributes["POSITION"] = -2;
+         }},
+        {"index accessor out of range", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.indices = 999;
+         }},
+        {"negative index accessor", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.indices = -2;
+         }},
+        {"NORMAL accessor out of range", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.attributes["NORMAL"] = 999;
+         }},
+        {"negative NORMAL accessor", [](tinygltf::Model&, tinygltf::Primitive& Primitive) {
+             Primitive.attributes["NORMAL"] = -2;
+         }},
+        {"POSITION buffer view out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[2].bufferView = 999;
+         }},
+        {"index buffer view out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[3].bufferView = 999;
+         }},
+        {"POSITION buffer out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.bufferViews[2].buffer = 999;
+         }},
+        {"index buffer out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.bufferViews[3].buffer = 999;
+         }},
+        {"POSITION accessor offset out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[2].byteOffset = Model.bufferViews[2].byteLength + 1;
+         }},
+        {"index accessor offset out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[3].byteOffset = Model.bufferViews[3].byteLength + 1;
+         }},
+        {"POSITION buffer view offset out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.bufferViews[2].byteOffset = Model.buffers[0].data.size() + 1;
+         }},
+        {"index buffer view offset out of range", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.bufferViews[3].byteOffset = Model.buffers[0].data.size() + 1;
+         }},
+        {"truncated POSITION buffer view", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.bufferViews[2].byteLength = sizeof(Float32);
+         }},
+        {"mismatched NORMAL count", [](tinygltf::Model& Model, tinygltf::Primitive& Primitive) {
+             Primitive.attributes["NORMAL"] = 4;
+             Model.accessors[4].count       = 2;
+         }},
+        {"draw index outside POSITION accessor", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             // Leave the valid sibling's index bytes intact.
+             Model.bufferViews[3].byteOffset = AppendBytes(Model.buffers[0].data, std::array<Uint16, 3>{0, 1, 3});
+         }},
+        {"unsupported index component type", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[3].componentType = TINYGLTF_COMPONENT_TYPE_SHORT;
+         }},
+        {"POSITION has two components", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[2].type = TINYGLTF_TYPE_VEC2;
+         }},
+        {"POSITION has integer components", [](tinygltf::Model& Model, tinygltf::Primitive&) {
+             Model.accessors[2].componentType = TINYGLTF_COMPONENT_TYPE_UNSIGNED_SHORT;
+         }},
+    };
+
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory     TempDir{"RadientGLTFLoaderTest"};
+    const std::string GLTFPath = WriteGLTFMeshFile(TempDir, false, true, R"GLTF(
+        "scene": 0,
+        "scenes": [{"name": "RecoveryScene", "nodes": [0]}],
+        "nodes": [
+            {"name": "MeshRoot", "mesh": 0, "translation": [1, 2, 3], "children": [1]},
+            {"name": "Child", "translation": [4, 5, 6]}
+        ])GLTF");
+
+    for (const MalformedPrimitiveCase& Case : Cases)
+    {
+        SCOPED_TRACE(Case.Name);
+        for (bool WithValidPrimitive : {false, true})
+        {
+            SCOPED_TRACE(WithValidPrimitive);
+            std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+            // Inject malformed references after parsing so parser validation does
+            // not prevent exercising the loader's primitive recovery boundary.
+            tinygltf::Model&           Model            = const_cast<tinygltf::Model&>(pDocument->GetModel());
+            const tinygltf::Primitive  ValidPrimitive   = Model.meshes[0].primitives[0];
+            const tinygltf::Accessor   PositionAccessor = Model.accessors[0];
+            const tinygltf::Accessor   IndexAccessor    = Model.accessors[1];
+            const tinygltf::BufferView PositionView     = Model.bufferViews[0];
+            const tinygltf::BufferView IndexView        = Model.bufferViews[1];
+            Model.accessors.push_back(PositionAccessor);
+            Model.accessors.push_back(IndexAccessor);
+            Model.accessors.push_back(PositionAccessor);
+            Model.bufferViews.push_back(PositionView);
+            Model.bufferViews.push_back(IndexView);
+            Model.accessors[2].bufferView             = 2;
+            Model.accessors[3].bufferView             = 3;
+            tinygltf::Primitive MalformedPrimitive    = ValidPrimitive;
+            MalformedPrimitive.attributes["POSITION"] = 2;
+            MalformedPrimitive.indices                = 3;
+            Case.Corrupt(Model, MalformedPrimitive);
+            Model.meshes[0].primitives = {MalformedPrimitive};
+            if (WithValidPrimitive)
+            {
+                Model.meshes[0].primitives.push_back(ValidPrimitive);
+            }
+
+            RadientImport::ImportedDocument Scene;
+            ScopedTopologyWarningCapture    Warnings;
+            ASSERT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_OK);
+            EXPECT_EQ(Warnings.WarningCount, 1u);
+            ASSERT_EQ(Scene.Nodes.size(), 2u);
+            EXPECT_EQ(Scene.Nodes[0].Name, "MeshRoot");
+            ExpectFloat3Near(Scene.Nodes[0].Transform.Position, {1.f, 2.f, 3.f});
+            ASSERT_EQ(Scene.Nodes[0].Children.size(), 1u);
+            EXPECT_EQ(Scene.Nodes[0].Children[0], 1u);
+            EXPECT_EQ(Scene.Nodes[1].Name, "Child");
+            ExpectFloat3Near(Scene.Nodes[1].Transform.Position, {4.f, 5.f, 6.f});
+            ASSERT_EQ(Scene.Scenes.size(), 1u);
+            EXPECT_EQ(Scene.Scenes[0].Name, "RecoveryScene");
+            ASSERT_EQ(Scene.Scenes[0].RootNodes.size(), 1u);
+            EXPECT_EQ(Scene.Scenes[0].RootNodes[0], 0u);
+
+            // Index validation may follow successful vertex scheduling. Those
+            // retained source reads must also finish after the document is released.
+            pDocument.reset();
+            ProcessQueuedTasks(*pThreadPool);
+            if (WithValidPrimitive)
+            {
+                ASSERT_EQ(Scene.Meshes.size(), 1u);
+                ASSERT_NE(Scene.Meshes[0], nullptr);
+                EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
+                ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
+                ExpectTopologyMeshDesc(Scene.Meshes[0], 3, 3);
+            }
+            else
+            {
+                EXPECT_TRUE(Scene.Meshes.empty());
+                EXPECT_EQ(Scene.Nodes[0].pMesh, nullptr);
+            }
+        }
+    }
+    pThreadPool->StopThreads();
+}
+
+TEST(RadientGLTFLoaderTest, LoadScenePropagatesStoppedManagerFailure)
+{
+    const RefCntAutoPtr<IThreadPool> pThreadPool = CreateThreadPool(ThreadPoolCreateInfo{0});
+    ASSERT_NE(pThreadPool, nullptr);
+    const RefCntAutoPtr<RadientAssetManagerImpl> pAssetManager = CreateLoaderAssetManager(pThreadPool);
+    ASSERT_NE(pAssetManager, nullptr);
+    TempDirectory                         TempDir{"RadientGLTFLoaderTest"};
+    const std::string                     GLTFPath  = WriteGLTFMeshFile(TempDir, false);
+    const std::shared_ptr<GLTF::Document> pDocument = LoadMetadataOnlyDocument(GLTFPath);
+    ASSERT_EQ(pAssetManager->Stop(nullptr), RADIENT_STATUS_OK);
+
+    RadientImport::ImportedDocument Scene;
+    ScopedTopologyWarningCapture    Warnings;
+    EXPECT_EQ(LoadScene(*pAssetManager, GLTFPath, pDocument, {}, Scene), RADIENT_STATUS_INVALID_OPERATION);
+    EXPECT_EQ(Warnings.WarningCount, 0u);
+    EXPECT_TRUE(Scene.Meshes.empty());
+    EXPECT_TRUE(Scene.Nodes.empty());
     pThreadPool->StopThreads();
 }
 
@@ -2287,7 +3460,10 @@ TEST(RadientGLTFLoaderTest, LoadSceneCreatesMeshAssetWithMaterial)
     EXPECT_EQ(Scene.Nodes[0].pMesh, Scene.Meshes[0]);
     ExpectFloat3Near(Scene.Nodes[0].Transform.Position, {1.f, 2.f, 3.f});
 
+    pDocument.reset();
     ProcessQueuedTasks(*pThreadPool);
+    EXPECT_STREQ(Scene.Meshes[0]->GetName(), "TriangleMesh");
+    EXPECT_STREQ(Materials[0]->GetName(), "MeshMaterial");
 
     EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(Scene.Meshes[0]), RADIENT_STATUS_OK);
     EXPECT_EQ(RadientMeshAssetManager::GetGPUResourceStatus(Scene.Meshes[0]), RADIENT_STATUS_NO_GPU_DATA);
@@ -2352,4 +3528,47 @@ TEST(RadientGLTFLoaderTest, RejectedTextureLoadsDoNotRetainDocument)
     ASSERT_EQ(Textures.size(), 1u);
     ASSERT_NE(Textures[0], nullptr);
     EXPECT_EQ(RadientTextureAssetManager::GetLoadStatus(Textures[0]), RADIENT_STATUS_INVALID_OPERATION);
+}
+
+
+TEST(RadientGLTFLoaderTest, TextureReferencesRetainDocumentContextBeforeAndAfterLoading)
+{
+    auto              Pool    = CreateThreadPool(ThreadPoolCreateInfo{0});
+    auto              Manager = CreateLoaderAssetManager(Pool);
+    TempDirectory     First{"RadientFirstDocument"};
+    TempDirectory     Second{"RadientSecondDocument"};
+    const std::string FirstURI  = WriteGLTFExternalTextureFile(First);
+    const std::string SecondURI = WriteGLTFExternalTextureFile(Second);
+    auto              A         = LoadTextures(*Manager, FirstURI);
+    auto              B         = LoadTextures(*Manager, SecondURI);
+    ASSERT_EQ(A.size(), 1u);
+    ASSERT_EQ(B.size(), 1u);
+    ASSERT_NE(A[0], nullptr);
+    ASSERT_NE(B[0], nullptr);
+    for (bool Loaded : {false, true})
+    {
+        if (Loaded)
+            ProcessQueuedTasks(*Pool);
+        const auto& RefA = A[0]->GetReference();
+        const auto& RefB = B[0]->GetReference();
+        EXPECT_STREQ(RefA.URI, "external.png");
+        EXPECT_STREQ(RefB.URI, "external.png");
+        EXPECT_STREQ(RefA.BaseURI, FirstURI.c_str());
+        EXPECT_STREQ(RefB.BaseURI, SecondURI.c_str());
+        EXPECT_NE(RefA, RefB);
+    }
+    // The public reference is a complete reload request, with no filesystem
+    // interpretation or document-specific path concatenation by the caller.
+    const auto&            Reference = A[0]->GetReference();
+    RadientTextureLoadInfo CI;
+    CI.URI     = Reference.URI;
+    CI.BaseURI = Reference.BaseURI;
+    RefCntAutoPtr<IRadientTextureAsset> Reloaded;
+    ASSERT_EQ(Manager->LoadTexture(CI, &Reloaded), RADIENT_STATUS_PENDING);
+    EXPECT_EQ(Reloaded->GetReference(), Reference);
+    ProcessQueuedTasks(*Pool);
+    EXPECT_EQ(RadientTextureAssetManager::GetLoadStatus(Reloaded), RADIENT_STATUS_OK);
+    EXPECT_EQ(RadientTextureAssetManager::GetTexturePayload(Reloaded), RadientTextureAssetManager::GetTexturePayload(A[0]));
+    EXPECT_NE(RadientTextureAssetManager::GetTexturePayload(A[0]), RadientTextureAssetManager::GetTexturePayload(B[0]));
+    Pool->StopThreads();
 }

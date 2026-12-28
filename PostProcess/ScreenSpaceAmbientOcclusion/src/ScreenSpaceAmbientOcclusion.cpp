@@ -33,7 +33,6 @@
 #include "GraphicsTypesX.hpp"
 #include "imgui.h"
 #include "ImGuiUtils.hpp"
-#include "ScreenSpaceReflection.hpp"
 #include "ShaderMacroHelper.hpp"
 
 namespace Diligent
@@ -44,6 +43,8 @@ namespace HLSL
 #include "Shaders/Common/public/ShaderDefinitions.fxh"
 #include "Shaders/PostProcess/ScreenSpaceAmbientOcclusion/public/ScreenSpaceAmbientOcclusionStructures.fxh"
 } // namespace HLSL
+
+static constexpr float OcclusionClearColor[4] = {1.0f, 0.0f, 0.0f, 0.0f};
 
 ScreenSpaceAmbientOcclusion::ScreenSpaceAmbientOcclusion(IRenderDevice* pDevice, const CreateInfo& CI) :
     m_SSAOAttribs{std::make_unique<HLSL::ScreenSpaceAmbientOcclusionAttribs>()},
@@ -58,6 +59,26 @@ ScreenSpaceAmbientOcclusion::ScreenSpaceAmbientOcclusion(IRenderDevice* pDevice,
 
 ScreenSpaceAmbientOcclusion::~ScreenSpaceAmbientOcclusion() = default;
 
+void ScreenSpaceAmbientOcclusion::ReleaseShaderBindings()
+{
+    for (auto& Entry : m_RenderTech)
+    {
+        Entry.second.pDepthMip   = nullptr;
+        Entry.second.pHistoryMip = nullptr;
+        Entry.second.SRB.Release();
+    }
+}
+
+void ScreenSpaceAmbientOcclusion::ReleaseBindings()
+{
+    ReleaseShaderBindings();
+    m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].Release();
+    m_pPrefilteredDepth.reset();
+    m_pConvolutedDepth.reset();
+    m_TextureCacheVersion  = 0;
+    m_MipChainCacheVersion = 0;
+}
+
 void ScreenSpaceAmbientOcclusion::PrepareResources(IRenderDevice* pDevice, IDeviceContext* pDeviceContext, PostFXContext* pPostFXContext, FEATURE_FLAGS FeatureFlags)
 {
     DEV_CHECK_ERR(pDevice != nullptr, "pDevice must not be null");
@@ -69,92 +90,69 @@ void ScreenSpaceAmbientOcclusion::PrepareResources(IRenderDevice* pDevice, IDevi
 
     m_CurrentFrameIdx = FrameDesc.Index;
 
-    const bool UseReverseDepth = (PostFXFeatureFlags & PostFXContext::FEATURE_FLAG_REVERSED_DEPTH) != 0;
-    if (m_FeatureFlags != FeatureFlags || m_UseReverseDepth != UseReverseDepth)
-    {
-        if ((m_FeatureFlags & (FEATURE_FLAG_HALF_PRECISION_DEPTH | FEATURE_FLAG_HALF_RESOLUTION)) !=
-            (FeatureFlags & (FEATURE_FLAG_HALF_PRECISION_DEPTH | FEATURE_FLAG_HALF_RESOLUTION)))
-        {
-            m_BackBufferWidth  = 0;
-            m_BackBufferHeight = 0;
-        }
+    constexpr FEATURE_FLAGS TargetFlags      = FEATURE_FLAG_HALF_PRECISION_DEPTH | FEATURE_FLAG_HALF_RESOLUTION;
+    const bool              FrameSizeChanged = m_BackBufferWidth != FrameDesc.Width || m_BackBufferHeight != FrameDesc.Height;
+    const bool              RecreateTargets  = FrameSizeChanged || (m_FeatureFlags & TargetFlags) != (FeatureFlags & TargetFlags);
+    m_FeatureFlags                           = FeatureFlags;
+    m_UseReverseDepth                        = (PostFXFeatureFlags & PostFXContext::FEATURE_FLAG_REVERSED_DEPTH) != 0;
 
-        m_FeatureFlags    = FeatureFlags;
-        m_UseReverseDepth = UseReverseDepth;
-    }
-
-    if (m_BackBufferWidth == FrameDesc.Width && m_BackBufferHeight == FrameDesc.Height)
+    PostFXTextureCache&  TextureCache    = pPostFXContext->GetTextureCache();
+    PostFXMipChainCache& MipChainCache   = pPostFXContext->GetMipChainCache();
+    const bool           UpdateOcclusion = FrameSizeChanged || m_TextureCacheVersion != TextureCache.GetVersion();
+    const bool           UpdateDepth     = RecreateTargets || m_MipChainCacheVersion != MipChainCache.GetVersion();
+    if (!UpdateOcclusion && !UpdateDepth)
         return;
 
-    for (auto& Iter : m_RenderTech)
-        Iter.second.SRB.Release();
+    ReleaseShaderBindings();
+
+    if (UpdateOcclusion)
+    {
+        TextureDesc Desc{"ScreenSpaceAmbientOcclusion::Occlusion", RESOURCE_DIM_TEX_2D,
+                         FrameDesc.Width, FrameDesc.Height, 1, m_BackBufferFormats.Occlusion};
+        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
+        Desc.ClearValue.SetColor(Desc.Format, OcclusionClearColor);
+        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION, TextureCache.Get(Desc));
+        m_TextureCacheVersion = TextureCache.GetVersion();
+    }
+
+    const bool       HalfResolution                 = (FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) != 0;
+    constexpr Uint32 DepthHistoryConvolutedMipCount = SSAO_DEPTH_HISTORY_CONVOLUTED_MAX_MIP + 1;
+    if (UpdateDepth)
+    {
+        m_pPrefilteredDepth.reset();
+        m_pConvolutedDepth.reset();
+        // History resampling uses linear filtering. Some WebGPU devices can render to R16_UNORM but cannot filter it.
+        const TextureFormatInfoExt& Unorm16          = pDevice->GetTextureFormatInfoExt(TEX_FORMAT_R16_UNORM);
+        const bool                  Unorm16Supported = (Unorm16.BindFlags & BIND_RENDER_TARGET) != 0 && Unorm16.Filterable;
+        m_BackBufferFormats.DepthPyramid             = (FeatureFlags & FEATURE_FLAG_HALF_PRECISION_DEPTH) && Unorm16Supported ? TEX_FORMAT_R16_UNORM : TEX_FORMAT_R32_FLOAT;
+
+        constexpr Uint32  DepthPrefilteredMipCount = SSAO_DEPTH_PREFILTERED_MAX_MIP + 1;
+        const TextureDesc PrefilteredDesc{"ScreenSpaceAmbientOcclusion::DepthPrefiltered", RESOURCE_DIM_TEX_2D,
+                                          HalfResolution ? FrameDesc.Width / 2 : FrameDesc.Width,
+                                          HalfResolution ? FrameDesc.Height / 2 : FrameDesc.Height,
+                                          1, m_BackBufferFormats.DepthPyramid};
+        const TextureDesc ConvolutedDesc{"ScreenSpaceAmbientOcclusion::DepthConvoluted", RESOURCE_DIM_TEX_2D,
+                                         FrameDesc.Width, FrameDesc.Height, 1, m_BackBufferFormats.DepthPyramid};
+        m_pPrefilteredDepth    = MipChainCache.Get(PrefilteredDesc, DepthPrefilteredMipCount);
+        m_pConvolutedDepth     = MipChainCache.Get(ConvolutedDesc, DepthHistoryConvolutedMipCount);
+        m_MipChainCacheVersion = MipChainCache.GetVersion();
+    }
+
+    if (!m_pPrefilteredDepth || !m_pConvolutedDepth || !m_Resources[RESOURCE_IDENTIFIER_OCCLUSION])
+    {
+        ReleaseBindings();
+        m_BackBufferWidth = m_BackBufferHeight = 0;
+        return;
+    }
+
+    if (!RecreateTargets)
+        return;
 
     m_BackBufferWidth  = FrameDesc.Width;
     m_BackBufferHeight = FrameDesc.Height;
 
-    bool Unorm16Supported                 = pDevice->GetTextureFormatInfoExt(TEX_FORMAT_R16_UNORM).BindFlags & BIND_RENDER_TARGET;
-    m_BackBufferFormats.ConvolutionDepth  = (FeatureFlags & FEATURE_FLAG_HALF_PRECISION_DEPTH) && Unorm16Supported ? TEX_FORMAT_R16_UNORM : TEX_FORMAT_R32_FLOAT;
-    m_BackBufferFormats.PrefileteredDepth = (FeatureFlags & FEATURE_FLAG_HALF_PRECISION_DEPTH) && Unorm16Supported ? TEX_FORMAT_R16_UNORM : TEX_FORMAT_R32_FLOAT;
-
     RenderDeviceWithCache_N Device{pDevice};
-
-    constexpr Uint32 DepthPrefilteredMipCount = SSAO_DEPTH_PREFILTERED_MAX_MIP + 1;
     {
-        m_PrefilteredDepthMipMapRTV.clear();
-        m_PrefilteredDepthMipMapSRV.clear();
-
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::DepthPrefiltered";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferWidth / 2 : m_BackBufferWidth;
-        Desc.Height    = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferHeight / 2 : m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.PrefileteredDepth;
-        Desc.MipLevels = std::min(ComputeMipLevelsCount(m_BackBufferWidth, m_BackBufferHeight), DepthPrefilteredMipCount);
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-
-        m_Resources.Insert(RESOURCE_IDENTIFIER_DEPTH_PREFILTERED, Device.CreateTexture(Desc, nullptr));
-        m_PrefilteredDepthMipMapSRV.resize(Desc.MipLevels);
-        m_PrefilteredDepthMipMapRTV.resize(Desc.MipLevels);
-
-        for (Uint32 MipLevel = 0; MipLevel < Desc.MipLevels; MipLevel++)
-        {
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_RENDER_TARGET;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].AsTexture()->CreateView(ViewDesc, &m_PrefilteredDepthMipMapRTV[MipLevel]);
-            }
-
-            if (SupportedFeatures.TextureSubresourceViews)
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_SHADER_RESOURCE;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].AsTexture()->CreateView(ViewDesc, &m_PrefilteredDepthMipMapSRV[MipLevel]);
-            }
-        }
-    }
-
-    if (!SupportedFeatures.TextureSubresourceViews)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::DepthPrefilteredIntermediate";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferWidth / 2 : m_BackBufferWidth;
-        Desc.Height    = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferHeight / 2 : m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.PrefileteredDepth;
-        Desc.MipLevels = std::min(ComputeMipLevelsCount(m_BackBufferWidth, m_BackBufferHeight), DepthPrefilteredMipCount);
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_DEPTH_PREFILTERED_INTERMEDIATE, Device.CreateTexture(Desc));
-    }
-
-    constexpr Uint32 DepthHistoryConvolutedMipCount = SSAO_DEPTH_HISTORY_CONVOLUTED_MAX_MIP + 1;
-    {
-        m_ConvolutedHistoryMipMapRTV.clear();
-        m_ConvolutedHistoryMipMapSRV.clear();
-
         TextureDesc Desc;
         Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionHistoryConvoluted";
         Desc.Type      = RESOURCE_DIM_TEX_2D;
@@ -163,186 +161,46 @@ void ScreenSpaceAmbientOcclusion::PrepareResources(IRenderDevice* pDevice, IDevi
         Desc.Format    = m_BackBufferFormats.Occlusion;
         Desc.MipLevels = std::min(ComputeMipLevelsCount(Desc.Width, Desc.Height), DepthHistoryConvolutedMipCount);
         Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
+        Desc.ClearValue.SetColor(Desc.Format, OcclusionClearColor);
 
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED, Device.CreateTexture(Desc, nullptr));
-        m_ConvolutedHistoryMipMapRTV.resize(Desc.MipLevels);
-        m_ConvolutedHistoryMipMapSRV.resize(Desc.MipLevels);
-
-        for (Uint32 MipLevel = 0; MipLevel < Desc.MipLevels; MipLevel++)
+        const RefCntAutoPtr<ITexture> pHistory = Device.CreateTexture(Desc);
+        RefCntAutoPtr<ITexture>       pIntermediate;
+        if (!SupportedFeatures.TextureSubresourceViews)
         {
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_RENDER_TARGET;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].AsTexture()->CreateView(ViewDesc, &m_ConvolutedHistoryMipMapRTV[MipLevel]);
-            }
-
-            if (SupportedFeatures.TextureSubresourceViews)
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_SHADER_RESOURCE;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].AsTexture()->CreateView(ViewDesc, &m_ConvolutedHistoryMipMapSRV[MipLevel]);
-            }
+            Desc.Name     = "ScreenSpaceAmbientOcclusion::OcclusionConvolutedIntermediate";
+            pIntermediate = Device.CreateTexture(Desc);
         }
-    }
-
-    if (!SupportedFeatures.TextureSubresourceViews)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionConvolutedIntermediate";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
-        Desc.MipLevels = std::min(ComputeMipLevelsCount(Desc.Width, Desc.Height), DepthPrefilteredMipCount);
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED_INTERMEDIATE, Device.CreateTexture(Desc));
-    }
-
-    {
-        m_ConvolutedDepthMipMapRTV.clear();
-        m_ConvolutedDepthMipMapSRV.clear();
-
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::DepthConvoluted";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.ConvolutionDepth;
-        Desc.MipLevels = std::min(ComputeMipLevelsCount(Desc.Width, Desc.Height), DepthHistoryConvolutedMipCount);
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-
-        m_Resources.Insert(RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED, Device.CreateTexture(Desc, nullptr));
-        m_ConvolutedDepthMipMapRTV.resize(Desc.MipLevels);
-        m_ConvolutedDepthMipMapSRV.resize(Desc.MipLevels);
-
-        for (Uint32 MipLevel = 0; MipLevel < Desc.MipLevels; MipLevel++)
-        {
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_RENDER_TARGET;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].AsTexture()->CreateView(ViewDesc, &m_ConvolutedDepthMipMapRTV[MipLevel]);
-            }
-
-            if (SupportedFeatures.TextureSubresourceViews)
-            {
-                TextureViewDesc ViewDesc;
-                ViewDesc.ViewType        = TEXTURE_VIEW_SHADER_RESOURCE;
-                ViewDesc.MostDetailedMip = MipLevel;
-                ViewDesc.NumMipLevels    = 1;
-                m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].AsTexture()->CreateView(ViewDesc, &m_ConvolutedDepthMipMapSRV[MipLevel]);
-            }
-        }
-    }
-
-    if (!SupportedFeatures.TextureSubresourceViews)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::DepthConvolutedIntermediate";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.ConvolutionDepth;
-        Desc.MipLevels = std::min(ComputeMipLevelsCount(Desc.Width, Desc.Height), DepthHistoryConvolutedMipCount);
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED_INTERMEDIATE, Device.CreateTexture(Desc));
+        m_pConvolutedHistory = std::make_unique<PostFXMipChain>(pHistory, pIntermediate, DepthHistoryConvolutedMipCount);
     }
 
     m_Resources[RESOURCE_IDENTIFIER_DEPTH_CHECKERBOARD_HALF_RES].Release();
-    if (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION)
+    m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HALF_RES].Release();
+    if (HalfResolution)
     {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::DepthCheckerboard";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth / 2;
-        Desc.Height    = m_BackBufferHeight / 2;
-        Desc.Format    = m_BackBufferFormats.CheckerBoardDepth;
+        TextureDesc Desc{"ScreenSpaceAmbientOcclusion::DepthCheckerboard", RESOURCE_DIM_TEX_2D,
+                         m_BackBufferWidth / 2, m_BackBufferHeight / 2, 1, m_BackBufferFormats.CheckerBoardDepth};
         Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
         m_Resources.Insert(RESOURCE_IDENTIFIER_DEPTH_CHECKERBOARD_HALF_RES, Device.CreateTexture(Desc));
+
+        Desc.Name   = "ScreenSpaceAmbientOcclusion::OcclusionHalfRes";
+        Desc.Format = m_BackBufferFormats.Occlusion;
+        Desc.ClearValue.SetColor(Desc.Format, OcclusionClearColor);
+        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_HALF_RES, Device.CreateTexture(Desc));
     }
 
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::Occlusion";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferWidth / 2 : m_BackBufferWidth;
-        Desc.Height    = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_BackBufferHeight / 2 : m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
+    const auto CreateHistoryTexture = [&](RESOURCE_IDENTIFIER Id, const char* Name, TEXTURE_FORMAT Format) {
+        TextureDesc Desc{Name, RESOURCE_DIM_TEX_2D, m_BackBufferWidth, m_BackBufferHeight, 1, Format};
         Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION, Device.CreateTexture(Desc));
-    }
+        Desc.ClearValue.SetColor(Format, OcclusionClearColor);
 
-    m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_UPSAMPLED].Release();
-    if (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::UpsampledOcclusion";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_UPSAMPLED, Device.CreateTexture(Desc));
-    }
+        RefCntAutoPtr<ITexture> pTexture = Device.CreateTexture(Desc);
+        pPostFXContext->ClearRenderTarget({pDevice, nullptr, pDeviceContext}, pTexture, Desc.ClearValue.Color);
+        m_Resources.Insert(Id, pTexture);
+    };
 
-    for (Uint32 TextureIdx = RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0; TextureIdx <= RESOURCE_IDENTIFIER_OCCLUSION_HISTORY1; TextureIdx++)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionHistory";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-
-        RefCntAutoPtr<ITexture> pTexture     = Device.CreateTexture(Desc);
-        float                   ClearColor[] = {1.0, 0.0, 0.0, 0.0};
-        pPostFXContext->ClearRenderTarget({pDevice, nullptr, pDeviceContext}, pTexture, ClearColor);
-        m_Resources.Insert(TextureIdx, pTexture);
-    }
-
-    for (Uint32 TextureIdx = RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0; TextureIdx <= RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH1; TextureIdx++)
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionHistoryLength";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.HistoryLength;
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-
-        RefCntAutoPtr<ITexture> pTexture     = Device.CreateTexture(Desc);
-        float                   ClearColor[] = {1.0, 0.0, 0.0, 0.0};
-        pPostFXContext->ClearRenderTarget({pDevice, nullptr, pDeviceContext}, pTexture, ClearColor);
-        m_Resources.Insert(TextureIdx, pTexture);
-    }
-
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionHistoyResampled";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESAMPLED, Device.CreateTexture(Desc));
-    }
-
-    {
-        TextureDesc Desc;
-        Desc.Name      = "ScreenSpaceAmbientOcclusion::OcclusionHistoyResolved";
-        Desc.Type      = RESOURCE_DIM_TEX_2D;
-        Desc.Width     = m_BackBufferWidth;
-        Desc.Height    = m_BackBufferHeight;
-        Desc.Format    = m_BackBufferFormats.Occlusion;
-        Desc.BindFlags = BIND_SHADER_RESOURCE | BIND_RENDER_TARGET;
-        m_Resources.Insert(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED, Device.CreateTexture(Desc));
-    }
+    CreateHistoryTexture(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0, "ScreenSpaceAmbientOcclusion::OcclusionHistoryLength0", m_BackBufferFormats.HistoryLength);
+    CreateHistoryTexture(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH1, "ScreenSpaceAmbientOcclusion::OcclusionHistoryLength1", m_BackBufferFormats.HistoryLength);
+    CreateHistoryTexture(RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED, "ScreenSpaceAmbientOcclusion::OcclusionHistoryResolved", m_BackBufferFormats.Occlusion);
 }
 
 POST_FX_EXECUTION_STATUS ScreenSpaceAmbientOcclusion::Execute(const RenderAttributes& RenderAttribs)
@@ -355,7 +213,9 @@ POST_FX_EXECUTION_STATUS ScreenSpaceAmbientOcclusion::Execute(const RenderAttrib
     DEV_CHECK_ERR(RenderAttribs.pNormalBufferSRV != nullptr, "RenderAttribs.pNormalBufferSRV must not be null");
     DEV_CHECK_ERR(RenderAttribs.pSSAOAttribs != nullptr, "RenderAttribs.pSSAOAttribs must not be null");
 
-    m_Resources.Insert(RESOURCE_IDENTIFIER_INPUT_DEPTH, RenderAttribs.pDepthBufferSRV->GetTexture());
+    if (!m_pPrefilteredDepth)
+        return POST_FX_EXECUTION_STATUS_FAILED;
+
     m_Resources.Insert(RESOURCE_IDENTIFIER_INPUT_NORMAL, RenderAttribs.pNormalBufferSRV->GetTexture());
 
     m_Algorithm = static_cast<ALGORITHM_TYPE>(RenderAttribs.pSSAOAttribs->Algorithm);
@@ -375,10 +235,13 @@ POST_FX_EXECUTION_STATUS ScreenSpaceAmbientOcclusion::Execute(const RenderAttrib
         ComputeConvolutedDepthHistory(RenderAttribs);
         ComputeResampledHistory(RenderAttribs);
         ComputeSpatialReconstruction(RenderAttribs);
+        m_LastFrameIdx = m_CurrentFrameIdx;
     }
     else
     {
         ComputePlaceholderTexture(RenderAttribs);
+        // The placeholder overwrites the resolved AO without updating the history length.
+        m_LastFrameIdx = ~0u;
     }
 
     // Release references to input resources
@@ -462,7 +325,7 @@ bool ScreenSpaceAmbientOcclusion::UpdateUI(HLSL::ScreenSpaceAmbientOcclusionAttr
 
 ITextureView* ScreenSpaceAmbientOcclusion::GetAmbientOcclusionSRV() const
 {
-    return m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED].GetTextureSRV();
+    return m_pPrefilteredDepth ? m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED].GetTextureSRV() : nullptr;
 }
 
 bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& RenderAttribs)
@@ -475,7 +338,8 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
     Macros.Add("SSAO_OPTION_INVERTED_DEPTH", m_UseReverseDepth);
     Macros.Add("SUPPORTED_SHADER_SRV", SupportedFeatures.TextureSubresourceViews);
     Macros.Add("SSAO_OPTION_HALF_RESOLUTION", (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) != 0);
-    Macros.Add("SSAO_OPTION_HALF_PRECISION_DEPTH", (m_FeatureFlags & FEATURE_FLAG_HALF_PRECISION_DEPTH) != 0);
+    Macros.Add("POSTFX_OPTION_OCTAHEDRAL_NORMALS", (m_FeatureFlags & FEATURE_FLAG_OCTAHEDRAL_NORMALS) != 0);
+    Macros.Add("SSAO_OPTION_HALF_PRECISION_DEPTH", m_BackBufferFormats.DepthPyramid == TEX_FORMAT_R16_UNORM);
 
     // SSAO_ALGORITHM affects only the ambient-occlusion shader. Keep it out of the shared macro set
     // so the other passes do not get algorithm-specific shader/PSO variants.
@@ -533,23 +397,18 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
             ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "cbCameraAttribs", SHADER_RESOURCE_VARIABLE_TYPE_STATIC);
             ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs", SHADER_RESOURCE_VARIABLE_TYPE_STATIC);
 
-            if (SupportedFeatures.TextureSubresourceViews)
+            ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_SourceDepth", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
+            if (!SupportedFeatures.TextureSubresourceViews)
             {
-                ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_TextureLastMip", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
-            }
-            else
-            {
-                ResourceLayout
-                    .AddVariable(SHADER_TYPE_PIXEL, "g_TextureMips", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                    // Immutable samplers are required for WebGL to work properly
-                    .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureMips", Sam_PointWrap);
+                // WebGL requires an immutable sampler for the full mip chain.
+                ResourceLayout.AddImmutableSampler(SHADER_TYPE_PIXEL, "g_SourceDepth", Sam_PointWrap);
             }
 
             RenderTech.InitializePSO(RenderAttribs.pDevice,
                                      RenderAttribs.pStateCache, "ScreenSpaceAmbientOcclusion::ComputePrefilteredDepthBuffer",
                                      VS, PS, ResourceLayout,
                                      {
-                                         m_BackBufferFormats.PrefileteredDepth,
+                                         m_BackBufferFormats.DepthPyramid,
                                      },
                                      TEX_FORMAT_UNKNOWN,
                                      DSS_DisableDepth, BS_Default, false, PSOFlags);
@@ -577,7 +436,7 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
                 .AddVariable(SHADER_TYPE_PIXEL, "cbCameraAttribs", SHADER_RESOURCE_VARIABLE_TYPE_STATIC)
                 .AddVariable(SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs", SHADER_RESOURCE_VARIABLE_TYPE_STATIC)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TexturePrefilteredDepth", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
+                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC, SHADER_VARIABLE_FLAG_UNFILTERABLE_FLOAT_TEXTURE_WEBGPU)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureBlueNoise", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
                 .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TexturePrefilteredDepth", Sam_PointClamp)
                 .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureNormal", Sam_PointClamp);
@@ -686,19 +545,13 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
                 SHADER_TYPE_PIXEL, Macros, ShaderFlags);
 
             PipelineResourceLayoutDescX ResourceLayout;
-            if (SupportedFeatures.TextureSubresourceViews)
+            ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_SourceHistory", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
+            ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_SourceDepth", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
+            if (!SupportedFeatures.TextureSubresourceViews)
             {
-                ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_TextureHistoryLastMip", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
-                ResourceLayout.AddVariable(SHADER_TYPE_PIXEL, "g_TextureDepthLastMip", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
-            }
-            else
-            {
-                ResourceLayout
-                    .AddVariable(SHADER_TYPE_PIXEL, "g_TextureHistoryMips", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                    .AddVariable(SHADER_TYPE_PIXEL, "g_TextureDepthMips", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                    // Immutable samplers are required for WebGL to work properly
-                    .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureHistoryMips", Sam_PointWrap)
-                    .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureDepthMips", Sam_PointWrap);
+                // WebGL requires immutable samplers for the full mip chains.
+                ResourceLayout.AddImmutableSampler(SHADER_TYPE_PIXEL, "g_SourceHistory", Sam_PointWrap);
+                ResourceLayout.AddImmutableSampler(SHADER_TYPE_PIXEL, "g_SourceDepth", Sam_PointWrap);
             }
 
             RenderTech.InitializePSO(RenderAttribs.pDevice,
@@ -706,7 +559,7 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
                                      VS, PS, ResourceLayout,
                                      {
                                          m_BackBufferFormats.Occlusion,
-                                         m_BackBufferFormats.ConvolutionDepth,
+                                         m_BackBufferFormats.DepthPyramid,
                                      },
                                      TEX_FORMAT_UNKNOWN,
                                      DSS_DisableDepth, BS_Default, false, PSOFlags);
@@ -735,7 +588,7 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureOcclusion", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureDepth", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureHistory", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
+                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC, SHADER_VARIABLE_FLAG_UNFILTERABLE_FLOAT_TEXTURE_WEBGPU)
                 .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureDepth", Sam_LinearClamp)
                 .AddImmutableSampler(SHADER_TYPE_PIXEL, "g_TextureOcclusion", Sam_PointClamp);
 
@@ -772,7 +625,7 @@ bool ScreenSpaceAmbientOcclusion::PrepareShadersAndPSO(const RenderAttributes& R
                 .AddVariable(SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs", SHADER_RESOURCE_VARIABLE_TYPE_STATIC)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureDepth", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC, SHADER_VARIABLE_FLAG_UNFILTERABLE_FLOAT_TEXTURE_WEBGPU)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureOcclusion", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
-                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC)
+                .AddVariable(SHADER_TYPE_PIXEL, "g_TextureNormal", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC, SHADER_VARIABLE_FLAG_UNFILTERABLE_FLOAT_TEXTURE_WEBGPU)
                 .AddVariable(SHADER_TYPE_PIXEL, "g_TextureHistory", SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC);
 
             RenderTech.InitializePSO(RenderAttribs.pDevice,
@@ -815,8 +668,6 @@ void ScreenSpaceAmbientOcclusion::UpdateConstantBuffer(const RenderAttributes& R
         m_SSAOAttribs->AlphaInterpolation = Alpha;
         RenderAttribs.pDeviceContext->UpdateBuffer(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER].AsBuffer(), 0, sizeof(HLSL::ScreenSpaceAmbientOcclusionAttribs), m_SSAOAttribs.get(), RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     }
-
-    m_LastFrameIdx = m_CurrentFrameIdx;
 }
 
 void ScreenSpaceAmbientOcclusion::ComputeDepthCheckerboard(const RenderAttributes& RenderAttribs)
@@ -829,7 +680,7 @@ void ScreenSpaceAmbientOcclusion::ComputeDepthCheckerboard(const RenderAttribute
     if (!RenderTech.IsInitializedSRB())
         RenderTech.InitializeSRB(false);
 
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_DEPTH].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(RenderAttribs.pDepthBufferSRV);
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeDownsampledDepth"};
 
@@ -846,120 +697,25 @@ void ScreenSpaceAmbientOcclusion::ComputeDepthCheckerboard(const RenderAttribute
 
 void ScreenSpaceAmbientOcclusion::ComputePrefilteredDepth(const RenderAttributes& RenderAttribs)
 {
-    RenderTechnique&                              RenderTech        = GetRenderTechnique(RENDER_TECH_COMPUTE_PREFILTERED_DEPTH_BUFFER);
-    const PostFXContext::SupportedDeviceFeatures& SupportedFeatures = RenderAttribs.pPostFXContext->GetSupportedFeatures();
+    RenderTechnique& RenderTech = GetRenderTechnique(RENDER_TECH_COMPUTE_PREFILTERED_DEPTH_BUFFER);
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs"}.Set(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER]);
         RenderTech.InitializeSRB(true);
+        RenderTech.pDepthMip = RenderTech.SRB->GetVariableByName(SHADER_TYPE_PIXEL, "g_SourceDepth");
     }
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeHierarchicalDepthBuffer"};
 
-    auto DepthResource = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_Resources[RESOURCE_IDENTIFIER_DEPTH_CHECKERBOARD_HALF_RES] : m_Resources[RESOURCE_IDENTIFIER_INPUT_DEPTH];
-
-    {
-        PostFXContext::TextureOperationAttribs CopyAttribs;
-        CopyAttribs.pDevice        = RenderAttribs.pDevice;
-        CopyAttribs.pStateCache    = RenderAttribs.pStateCache;
-        CopyAttribs.pDeviceContext = RenderAttribs.pDeviceContext;
-        RenderAttribs.pPostFXContext->CopyTextureDepth(CopyAttribs, DepthResource.GetTextureSRV(), m_PrefilteredDepthMipMapRTV[0]);
-    }
-
-    if (!SupportedFeatures.TextureSubresourceViews)
-    {
-        CopyTextureAttribs CopyAttribs;
-        CopyAttribs.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED];
-        CopyAttribs.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED_INTERMEDIATE];
-        CopyAttribs.SrcMipLevel              = 0;
-        CopyAttribs.DstMipLevel              = 0;
-        CopyAttribs.SrcSlice                 = 0;
-        CopyAttribs.DstSlice                 = 0;
-        CopyAttribs.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        CopyAttribs.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        RenderAttribs.pDeviceContext->CopyTexture(CopyAttribs);
-    }
-
-    if (SupportedFeatures.TransitionSubresources)
-    {
-        StateTransitionDesc TransitionDescW2W[] = {
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].AsTexture(),
-                                RESOURCE_STATE_UNKNOWN, RESOURCE_STATE_RENDER_TARGET,
-                                STATE_TRANSITION_FLAG_UPDATE_STATE},
-        };
-        RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TransitionDescW2W), TransitionDescW2W);
-
-        ShaderResourceVariableX TextureLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureLastMip"};
-        for (Uint32 MipLevel = 1; MipLevel < m_PrefilteredDepthMipMapRTV.size(); MipLevel++)
-        {
-            StateTransitionDesc TranslationW2R[] = {
-                StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].AsTexture(),
-                                    RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                    MipLevel - 1, 1, 0, REMAINING_ARRAY_SLICES,
-                                    STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_NONE},
-            };
-
-            TextureLastMipSV.Set(m_PrefilteredDepthMipMapSRV[MipLevel - 1]);
-            RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TranslationW2R), TranslationW2R);
-            RenderAttribs.pDeviceContext->SetRenderTargets(1, &m_PrefilteredDepthMipMapRTV[MipLevel], nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-            RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-            RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_NONE);
-            RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
-        }
-
-        StateTransitionDesc TransitionDescW2R[] = {
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].AsTexture(),
-                                RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                static_cast<Uint32>(m_PrefilteredDepthMipMapRTV.size() - 1), 1, 0, REMAINING_ARRAY_SLICES,
-                                STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_UPDATE_STATE},
-        };
-        RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TransitionDescW2R), TransitionDescW2R);
-    }
-    else
-    {
-        if (SupportedFeatures.TextureSubresourceViews)
-        {
-            ShaderResourceVariableX TextureLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureLastMip"};
-            for (Uint32 MipLevel = 1; MipLevel < m_PrefilteredDepthMipMapRTV.size(); MipLevel++)
-            {
-                TextureLastMipSV.Set(m_PrefilteredDepthMipMapSRV[MipLevel - 1]);
-                RenderAttribs.pDeviceContext->SetRenderTargets(1, &m_PrefilteredDepthMipMapRTV[MipLevel], nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-                RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-                RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_NONE);
-                RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
-            }
-        }
-        else
-        {
-            ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureMips"}.Set(m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED_INTERMEDIATE].GetTextureSRV());
-
-            for (Uint32 MipLevel = 1; MipLevel < m_PrefilteredDepthMipMapRTV.size(); MipLevel++)
-            {
-                // We use StartVertexLocation to pass the mipmap level of the depth texture for convolution
-                VERIFY_EXPR(SupportedFeatures.ShaderBaseVertexOffset);
-                const Uint32 VertexOffset = 3u * (MipLevel - 1);
-                RenderAttribs.pDeviceContext->SetRenderTargets(1, &m_PrefilteredDepthMipMapRTV[MipLevel], nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-                RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-                RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-                RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1, VertexOffset});
-                RenderAttribs.pDeviceContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-
-                CopyTextureAttribs CopyMipAttribs;
-                CopyMipAttribs.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED];
-                CopyMipAttribs.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED_INTERMEDIATE];
-                CopyMipAttribs.SrcMipLevel              = MipLevel;
-                CopyMipAttribs.DstMipLevel              = MipLevel;
-                CopyMipAttribs.SrcSlice                 = 0;
-                CopyMipAttribs.DstSlice                 = 0;
-                CopyMipAttribs.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                CopyMipAttribs.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                RenderAttribs.pDeviceContext->CopyTexture(CopyMipAttribs);
-            }
-        }
-    }
-    RenderAttribs.pDeviceContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    ITextureView* const pDepthSRV = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ?
+        m_Resources[RESOURCE_IDENTIFIER_DEPTH_CHECKERBOARD_HALF_RES].GetTextureSRV() :
+        RenderAttribs.pDepthBufferSRV;
+    RenderAttribs.pPostFXContext->BuildDepthPyramid(
+        {RenderAttribs.pDevice, RenderAttribs.pStateCache, RenderAttribs.pDeviceContext},
+        pDepthSRV, RenderTech, SSAO_DEPTH_PREFILTERED_MAX_MIP + 1,
+        {*m_pPrefilteredDepth, RenderTech.pDepthMip});
 }
 
 void ScreenSpaceAmbientOcclusion::ComputeAmbientOcclusion(const RenderAttributes& RenderAttribs)
@@ -968,25 +724,24 @@ void ScreenSpaceAmbientOcclusion::ComputeAmbientOcclusion(const RenderAttributes
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs"}.Set(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER]);
         RenderTech.InitializeSRB(true);
     }
 
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TexturePrefilteredDepth"}.Set(m_Resources[RESOURCE_IDENTIFIER_DEPTH_PREFILTERED].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TexturePrefilteredDepth"}.Set(m_pPrefilteredDepth->GetSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureNormal"}.Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_NORMAL].GetTextureSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureBlueNoise"}.Set(RenderAttribs.pPostFXContext->Get2DBlueNoiseSRV(PostFXContext::BLUE_NOISE_DIMENSION_ZW));
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeAmbientOcclusion"};
 
-    ITextureView* pRTVs[] = {
-        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureRTV(),
-    };
+    const RESOURCE_IDENTIFIER OcclusionId = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ?
+        RESOURCE_IDENTIFIER_OCCLUSION_HALF_RES :
+        RESOURCE_IDENTIFIER_OCCLUSION;
+    ITextureView* pRTV = m_Resources[OcclusionId].GetTextureRTV();
 
-    float ClearColor[] = {1.0, 0.0, 0.0, 0.0};
-
-    RenderAttribs.pDeviceContext->SetRenderTargets(1, pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTVs[0], ClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    RenderAttribs.pDeviceContext->SetRenderTargets(1, &pRTV, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTV, OcclusionClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
     RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
@@ -1002,18 +757,18 @@ void ScreenSpaceAmbientOcclusion::ComputeBilateralUpsampling(const RenderAttribu
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs"}.Set(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER]);
         RenderTech.InitializeSRB(true);
     }
 
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_DEPTH].GetTextureSRV());
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(RenderAttribs.pDepthBufferSRV);
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HALF_RES].GetTextureSRV());
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeBilateralUpsampling"};
 
     ITextureView* pRTVs[] = {
-        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_UPSAMPLED].GetTextureRTV(),
+        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureRTV(),
     };
 
     RenderAttribs.pDeviceContext->SetRenderTargets(1, pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
@@ -1039,7 +794,7 @@ void ScreenSpaceAmbientOcclusion::ComputeTemporalAccumulation(const RenderAttrib
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs"}.Set(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER]);
         RenderTech.InitializeSRB(true);
     }
@@ -1048,11 +803,9 @@ void ScreenSpaceAmbientOcclusion::ComputeTemporalAccumulation(const RenderAttrib
     const Uint32 CurrFrameIdx = (FrameIndex + 0) & 0x01;
     const Uint32 PrevFrameIdx = (FrameIndex + 1) & 0x01;
 
-    auto OcclusionResource = (m_FeatureFlags & FEATURE_FLAG_HALF_RESOLUTION) ? m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_UPSAMPLED] :
-                                                                               m_Resources[RESOURCE_IDENTIFIER_OCCLUSION];
-
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureCurrOcclusion"}.Set(OcclusionResource.GetTextureSRV());
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TexturePrevOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0 + PrevFrameIdx].GetTextureSRV());
+    // Spatial reconstruction overwrites the previous frame's resolved AO only after this pass has read it.
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureCurrOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TexturePrevOcclusion"}.Set(GetAmbientOcclusionSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistory"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0 + PrevFrameIdx].GetTextureSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureCurrDepth"}.Set(RenderAttribs.pPostFXContext->GetReprojectedDepth());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TexturePrevDepth"}.Set(RenderAttribs.pPostFXContext->GetPreviousDepth());
@@ -1060,16 +813,15 @@ void ScreenSpaceAmbientOcclusion::ComputeTemporalAccumulation(const RenderAttrib
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeTemporalAccumulation"};
 
-    float ClearColor[] = {1.0, 0.0, 0.0, 0.0};
-
+    // Write accumulated AO directly to the first mip of the history pyramid.
     ITextureView* pRTVs[] = {
-        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0 + CurrFrameIdx].GetTextureRTV(),
+        m_pConvolutedHistory->RTVs[0],
         m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0 + CurrFrameIdx].GetTextureRTV(),
     };
 
     RenderAttribs.pDeviceContext->SetRenderTargets(_countof(pRTVs), pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTVs[0], ClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTVs[1], ClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTVs[0], OcclusionClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    RenderAttribs.pDeviceContext->ClearRenderTarget(pRTVs[1], OcclusionClearColor, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
     RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
@@ -1078,184 +830,22 @@ void ScreenSpaceAmbientOcclusion::ComputeTemporalAccumulation(const RenderAttrib
 
 void ScreenSpaceAmbientOcclusion::ComputeConvolutedDepthHistory(const RenderAttributes& RenderAttribs)
 {
-    RenderTechnique&                              RenderTech        = GetRenderTechnique(RENDER_TECH_COMPUTE_CONVOLUTED_DEPTH_HISTORY);
-    const PostFXContext::SupportedDeviceFeatures& SupportedFeatures = RenderAttribs.pPostFXContext->GetSupportedFeatures();
+    RenderTechnique& RenderTech = GetRenderTechnique(RENDER_TECH_COMPUTE_CONVOLUTED_DEPTH_HISTORY);
 
     if (!RenderTech.IsInitializedSRB())
+    {
         RenderTech.InitializeSRB(false);
+        RenderTech.pHistoryMip = RenderTech.SRB->GetVariableByName(SHADER_TYPE_PIXEL, "g_SourceHistory");
+        RenderTech.pDepthMip   = RenderTech.SRB->GetVariableByName(SHADER_TYPE_PIXEL, "g_SourceDepth");
+    }
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeConvolutedDepthHistory"};
 
-    const Uint32 FrameIndex   = RenderAttribs.pPostFXContext->GetFrameDesc().Index;
-    const Uint32 CurrFrameIdx = (FrameIndex + 0) & 0x01;
-
-    {
-        CopyTextureAttribs CopyAttribsHistory;
-        CopyAttribsHistory.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0 + CurrFrameIdx];
-        CopyAttribsHistory.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED];
-        CopyAttribsHistory.SrcMipLevel              = 0;
-        CopyAttribsHistory.DstMipLevel              = 0;
-        CopyAttribsHistory.SrcSlice                 = 0;
-        CopyAttribsHistory.DstSlice                 = 0;
-        CopyAttribsHistory.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        CopyAttribsHistory.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        RenderAttribs.pDeviceContext->CopyTexture(CopyAttribsHistory);
-    }
-
-    {
-        PostFXContext::TextureOperationAttribs CopyAttribs;
-        CopyAttribs.pDevice        = RenderAttribs.pDevice;
-        CopyAttribs.pStateCache    = RenderAttribs.pStateCache;
-        CopyAttribs.pDeviceContext = RenderAttribs.pDeviceContext;
-        RenderAttribs.pPostFXContext->CopyTextureDepth(CopyAttribs, m_Resources[RESOURCE_IDENTIFIER_INPUT_DEPTH].GetTextureSRV(), m_ConvolutedDepthMipMapRTV[0]);
-    }
-
-    if (!SupportedFeatures.TextureSubresourceViews)
-    {
-        CopyTextureAttribs CopyAttribsHistory;
-        CopyAttribsHistory.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED];
-        CopyAttribsHistory.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED_INTERMEDIATE];
-        CopyAttribsHistory.SrcMipLevel              = 0;
-        CopyAttribsHistory.DstMipLevel              = 0;
-        CopyAttribsHistory.SrcSlice                 = 0;
-        CopyAttribsHistory.DstSlice                 = 0;
-        CopyAttribsHistory.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        CopyAttribsHistory.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        RenderAttribs.pDeviceContext->CopyTexture(CopyAttribsHistory);
-
-        CopyTextureAttribs CopyAttribsDepth;
-        CopyAttribsDepth.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED];
-        CopyAttribsDepth.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED_INTERMEDIATE];
-        CopyAttribsDepth.SrcMipLevel              = 0;
-        CopyAttribsDepth.DstMipLevel              = 0;
-        CopyAttribsDepth.SrcSlice                 = 0;
-        CopyAttribsDepth.DstSlice                 = 0;
-        CopyAttribsDepth.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        CopyAttribsDepth.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-        RenderAttribs.pDeviceContext->CopyTexture(CopyAttribsDepth);
-    }
-
-    if (SupportedFeatures.TransitionSubresources)
-    {
-        StateTransitionDesc TransitionDescW2W[] = {
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].AsTexture(),
-                                RESOURCE_STATE_UNKNOWN, RESOURCE_STATE_RENDER_TARGET, STATE_TRANSITION_FLAG_UPDATE_STATE},
-
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].AsTexture(),
-                                RESOURCE_STATE_UNKNOWN, RESOURCE_STATE_RENDER_TARGET, STATE_TRANSITION_FLAG_UPDATE_STATE},
-        };
-        RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TransitionDescW2W), TransitionDescW2W);
-
-        ShaderResourceVariableX TextureHistoryLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistoryLastMip"};
-        ShaderResourceVariableX TextureDepthLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepthLastMip"};
-
-        for (Uint32 MipLevel = 1; MipLevel < m_ConvolutedHistoryMipMapRTV.size(); MipLevel++)
-        {
-            StateTransitionDesc TranslationW2R[] = {
-                StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].AsTexture(),
-                                    RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                    MipLevel - 1, 1, 0, REMAINING_ARRAY_SLICES,
-                                    STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_NONE},
-                StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].AsTexture(),
-                                    RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                    MipLevel - 1, 1, 0, REMAINING_ARRAY_SLICES,
-                                    STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_NONE},
-            };
-
-            TextureHistoryLastMipSV.Set(m_ConvolutedHistoryMipMapSRV[MipLevel - 1]);
-            TextureDepthLastMipSV.Set(m_ConvolutedDepthMipMapSRV[MipLevel - 1]);
-
-            ITextureView* pRTVs[] = {
-                m_ConvolutedHistoryMipMapRTV[MipLevel],
-                m_ConvolutedDepthMipMapRTV[MipLevel]};
-
-            RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TranslationW2R), TranslationW2R);
-            RenderAttribs.pDeviceContext->SetRenderTargets(_countof(pRTVs), pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-            RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-            RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_NONE);
-            RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
-        }
-
-        StateTransitionDesc TransitionDescW2R[] = {
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].AsTexture(),
-                                RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                static_cast<Uint32>(m_ConvolutedHistoryMipMapRTV.size() - 1), 1, 0, REMAINING_ARRAY_SLICES,
-                                STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_UPDATE_STATE},
-            StateTransitionDesc{m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].AsTexture(),
-                                RESOURCE_STATE_RENDER_TARGET, RESOURCE_STATE_SHADER_RESOURCE,
-                                static_cast<Uint32>(m_ConvolutedDepthMipMapRTV.size() - 1), 1, 0, REMAINING_ARRAY_SLICES,
-                                STATE_TRANSITION_TYPE_IMMEDIATE, STATE_TRANSITION_FLAG_UPDATE_STATE},
-        };
-        RenderAttribs.pDeviceContext->TransitionResourceStates(_countof(TransitionDescW2R), TransitionDescW2R);
-    }
-    else
-    {
-        if (SupportedFeatures.TextureSubresourceViews)
-        {
-            ShaderResourceVariableX TextureHistoryLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistoryLastMip"};
-            ShaderResourceVariableX TextureDepthLastMipSV{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepthLastMip"};
-
-            for (Uint32 MipLevel = 1; MipLevel < m_ConvolutedHistoryMipMapRTV.size(); MipLevel++)
-            {
-                TextureHistoryLastMipSV.Set(m_ConvolutedHistoryMipMapSRV[MipLevel - 1]);
-                TextureDepthLastMipSV.Set(m_ConvolutedDepthMipMapSRV[MipLevel - 1]);
-
-                ITextureView* pRTVs[] = {
-                    m_ConvolutedHistoryMipMapRTV[MipLevel],
-                    m_ConvolutedDepthMipMapRTV[MipLevel]};
-
-                RenderAttribs.pDeviceContext->SetRenderTargets(_countof(pRTVs), pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-                RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-                RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_NONE);
-                RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
-            }
-        }
-        else
-        {
-            ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistoryMips"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED_INTERMEDIATE].GetTextureSRV());
-            ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepthMips"}.Set(m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED_INTERMEDIATE].GetTextureSRV());
-
-            for (Uint32 MipLevel = 1; MipLevel < m_ConvolutedHistoryMipMapRTV.size(); MipLevel++)
-            {
-                // We use StartVertexLocation to pass the mipmap level of the depth texture for convolution
-                VERIFY_EXPR(SupportedFeatures.ShaderBaseVertexOffset);
-                const Uint32 VertexOffset = 3u * (MipLevel - 1);
-
-                ITextureView* pRTVs[] = {
-                    m_ConvolutedHistoryMipMapRTV[MipLevel],
-                    m_ConvolutedDepthMipMapRTV[MipLevel]};
-
-                RenderAttribs.pDeviceContext->SetRenderTargets(_countof(pRTVs), pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-                RenderAttribs.pDeviceContext->SetPipelineState(RenderTech.PSO);
-                RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-                RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1, VertexOffset});
-                RenderAttribs.pDeviceContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-
-                CopyTextureAttribs CopyAttribsHistory;
-                CopyAttribsHistory.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED];
-                CopyAttribsHistory.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED_INTERMEDIATE];
-                CopyAttribsHistory.SrcMipLevel              = MipLevel;
-                CopyAttribsHistory.DstMipLevel              = MipLevel;
-                CopyAttribsHistory.SrcSlice                 = 0;
-                CopyAttribsHistory.DstSlice                 = 0;
-                CopyAttribsHistory.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                CopyAttribsHistory.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                RenderAttribs.pDeviceContext->CopyTexture(CopyAttribsHistory);
-
-                CopyTextureAttribs CopyAttribsDepth;
-                CopyAttribsDepth.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED];
-                CopyAttribsDepth.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED_INTERMEDIATE];
-                CopyAttribsDepth.SrcMipLevel              = MipLevel;
-                CopyAttribsDepth.DstMipLevel              = MipLevel;
-                CopyAttribsDepth.SrcSlice                 = 0;
-                CopyAttribsDepth.DstSlice                 = 0;
-                CopyAttribsDepth.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                CopyAttribsDepth.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-                RenderAttribs.pDeviceContext->CopyTexture(CopyAttribsDepth);
-            }
-        }
-    }
-    RenderAttribs.pDeviceContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
+    const PostFXDepthPyramidBuilder::Target History{*m_pConvolutedHistory, RenderTech.pHistoryMip};
+    RenderAttribs.pPostFXContext->BuildDepthPyramid(
+        {RenderAttribs.pDevice, RenderAttribs.pStateCache, RenderAttribs.pDeviceContext},
+        RenderAttribs.pDepthBufferSRV, RenderTech, SSAO_DEPTH_HISTORY_CONVOLUTED_MAX_MIP + 1,
+        {*m_pConvolutedDepth, RenderTech.pDepthMip}, &History);
 }
 
 void ScreenSpaceAmbientOcclusion::ComputeResampledHistory(const RenderAttributes& RenderAttribs)
@@ -1264,22 +854,23 @@ void ScreenSpaceAmbientOcclusion::ComputeResampledHistory(const RenderAttributes
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         RenderTech.InitializeSRB(true);
     }
 
     const Uint32 FrameIndex   = RenderAttribs.pPostFXContext->GetFrameDesc().Index;
     const Uint32 CurrFrameIdx = (FrameIndex + 0) & 0x01;
 
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_CONVOLUTED].GetTextureSRV());
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(m_Resources[RESOURCE_IDENTIFIER_DEPTH_CONVOLUTED].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_pConvolutedHistory->GetSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(m_pConvolutedDepth->GetSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistory"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0 + CurrFrameIdx].GetTextureSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureNormal"}.Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_NORMAL].GetTextureSRV());
 
     ScopedDebugGroup DebugGroup{RenderAttribs.pDeviceContext, "ComputeResampledHistory"};
 
+    // Temporal accumulation has finished reading the full-resolution occlusion.
     ITextureView* pRTVs[] = {
-        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESAMPLED].GetTextureRTV(),
+        m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureRTV(),
     };
 
     RenderAttribs.pDeviceContext->SetRenderTargets(1, pRTVs, nullptr, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
@@ -1295,7 +886,7 @@ void ScreenSpaceAmbientOcclusion::ComputeSpatialReconstruction(const RenderAttri
 
     if (!RenderTech.IsInitializedSRB())
     {
-        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB());
+        ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbCameraAttribs"}.Set(RenderAttribs.pPostFXContext->GetCameraAttribsCB(), SET_SHADER_RESOURCE_FLAG_ALLOW_OVERWRITE);
         ShaderResourceVariableX{RenderTech.PSO, SHADER_TYPE_PIXEL, "cbScreenSpaceAmbientOcclusionAttribs"}.Set(m_Resources[RESOURCE_IDENTIFIER_CONSTANT_BUFFER]);
         RenderTech.InitializeSRB(true);
     }
@@ -1303,8 +894,8 @@ void ScreenSpaceAmbientOcclusion::ComputeSpatialReconstruction(const RenderAttri
     const Uint32 FrameIndex   = RenderAttribs.pPostFXContext->GetFrameDesc().Index;
     const Uint32 CurrFrameIdx = (FrameIndex + 0) & 0x01;
 
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_DEPTH].GetTextureSRV());
-    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESAMPLED].GetTextureSRV());
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureDepth"}.Set(RenderAttribs.pDepthBufferSRV);
+    ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureOcclusion"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION].GetTextureSRV());
     ShaderResourceVariableX(RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureNormal").Set(m_Resources[RESOURCE_IDENTIFIER_INPUT_NORMAL].GetTextureSRV());
     ShaderResourceVariableX{RenderTech.SRB, SHADER_TYPE_PIXEL, "g_TextureHistory"}.Set(m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_LENGTH0 + CurrFrameIdx].GetTextureSRV());
 
@@ -1319,17 +910,6 @@ void ScreenSpaceAmbientOcclusion::ComputeSpatialReconstruction(const RenderAttri
     RenderAttribs.pDeviceContext->CommitShaderResources(RenderTech.SRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
     RenderAttribs.pDeviceContext->Draw({3, DRAW_FLAG_VERIFY_ALL, 1});
     RenderAttribs.pDeviceContext->SetRenderTargets(0, nullptr, nullptr, RESOURCE_STATE_TRANSITION_MODE_NONE);
-
-    CopyTextureAttribs CopyAttribs;
-    CopyAttribs.pSrcTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY_RESOLVED];
-    CopyAttribs.pDstTexture              = m_Resources[RESOURCE_IDENTIFIER_OCCLUSION_HISTORY0 + CurrFrameIdx];
-    CopyAttribs.SrcMipLevel              = 0;
-    CopyAttribs.DstMipLevel              = 0;
-    CopyAttribs.SrcSlice                 = 0;
-    CopyAttribs.DstSlice                 = 0;
-    CopyAttribs.SrcTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-    CopyAttribs.DstTextureTransitionMode = RESOURCE_STATE_TRANSITION_MODE_TRANSITION;
-    RenderAttribs.pDeviceContext->CopyTexture(CopyAttribs);
 }
 
 ScreenSpaceAmbientOcclusion::RenderTechnique& ScreenSpaceAmbientOcclusion::GetRenderTechnique(RENDER_TECH RenderTech)

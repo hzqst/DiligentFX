@@ -36,6 +36,7 @@
 #include "GraphicsAccessories.hpp"
 #include "GLTF_PBR_Renderer.hpp"
 #include "GLTFLoader.hpp"
+#include "MapHelper.hpp"
 #include "PlatformMisc.hpp"
 
 #include <algorithm>
@@ -67,6 +68,18 @@ bool RequiresOutputSRGBConversion(TEXTURE_FORMAT Format)
 {
     return Format == TEX_FORMAT_RGBA8_UNORM ||
         Format == TEX_FORMAT_BGRA8_UNORM;
+}
+
+void SetGBufferWriteMasks(GraphicsPipelineDesc& GraphicsDesc, PBR_Renderer::PSO_FLAGS OutputFlags)
+{
+    for (Uint32 Index = 0; Index < GraphicsDesc.NumRenderTargets; ++Index)
+    {
+        const RadientFrameRenderTargets::GBufferTarget Target = static_cast<RadientFrameRenderTargets::GBufferTarget>(Index);
+        if ((OutputFlags & RadientTesseraGeometryRenderer::GetOutputFlag(Target)) == 0)
+        {
+            GraphicsDesc.BlendDesc.RenderTargets[Index].RenderTargetWriteMask = COLOR_MASK_NONE;
+        }
+    }
 }
 
 RADIENT_STATUS GetPipelineStatus(IPipelineState* pPSO)
@@ -125,9 +138,16 @@ void BindVertexPool(IVertexPool&    VertexPool,
 
 } // namespace
 
-RadientTesseraGeometryPass::RadientTesseraGeometryPass(bool EnableAsyncPipelineCompilation) noexcept :
+RadientTesseraGeometryPass::RadientTesseraGeometryPass(bool                         EnableAsyncPipelineCompilation,
+                                                       PBR_Renderer::PSO_FLAGS      OutputFlags,
+                                                       PBR_Renderer::RenderPassType PassType) noexcept :
+    m_OutputFlags{OutputFlags & RadientTesseraGeometryRenderer::AllOutputFlags},
+    m_DrawableStorage{PassType == PBR_Renderer::RenderPassType::OITLayers ? DrawableStorage::Sparse : DrawableStorage::Dense},
+    m_PassType{PassType},
     m_EnableAsyncPipelineCompilation{EnableAsyncPipelineCompilation}
 {
+    VERIFY_EXPR(m_OutputFlags == OutputFlags);
+    VERIFY_EXPR(m_PassType == PBR_Renderer::RenderPassType::Main || m_PassType == PBR_Renderer::RenderPassType::OITLayers);
 }
 
 RADIENT_STATUS RadientTesseraGeometryPass::Prepare(RadientTesseraGeometryRenderer&    Renderer,
@@ -139,13 +159,46 @@ RADIENT_STATUS RadientTesseraGeometryPass::Prepare(RadientTesseraGeometryRendere
                                                    bool                               EnableIBL)
 {
     if (pDevice == nullptr || pContext == nullptr)
-        return RADIENT_STATUS_OK;
+        return RADIENT_STATUS_OUT_OF_DATE;
 
     PBR_Renderer* pRenderer = Renderer.GetRenderer();
     if (pRenderer == nullptr)
     {
         UNEXPECTED("Tessera geometry renderer was not initialized before preparing a geometry pass");
         return RADIENT_STATUS_INVALID_OPERATION;
+    }
+
+    std::array<TEXTURE_FORMAT, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT> RTVFormats{};
+
+    Uint32         NumRenderTargets = RadientFrameRenderTargets::GBUFFER_TARGET_COUNT;
+    TEXTURE_FORMAT DSVFormat        = TEX_FORMAT_UNKNOWN;
+    if (m_PassType == PBR_Renderer::RenderPassType::OITLayers)
+    {
+        if (pRenderer->GetSettings().OITLayerCount == 0)
+            return RADIENT_STATUS_INVALID_OPERATION;
+        if (!Targets.GetOITResources())
+            return RADIENT_STATUS_OUT_OF_DATE;
+
+        NumRenderTargets = 1;
+        RTVFormats[0]    = PBR_Renderer::OITTailFmt;
+        DSVFormat        = GetTextureViewFormat(Targets.GetOITDepthDSV());
+
+        DebugView = PBR_Renderer::DebugViewType::None;
+        EnableIBL = false;
+    }
+    else
+    {
+        DSVFormat = GetTextureViewFormat(Targets.GetDepthDSV());
+        for (Uint32 TargetIndex = 0; TargetIndex < NumRenderTargets; ++TargetIndex)
+        {
+            ITextureView* const pRTV = Targets.GetGBufferRTV(static_cast<RadientFrameRenderTargets::GBufferTarget>(TargetIndex));
+            if (pRTV == nullptr)
+                return RADIENT_STATUS_OUT_OF_DATE;
+
+            RTVFormats[TargetIndex] = GetTextureViewFormat(pRTV);
+            if (RTVFormats[TargetIndex] == TEX_FORMAT_UNKNOWN)
+                return RADIENT_STATUS_INVALID_ARGUMENT;
+        }
     }
 
     if (m_NativeMultiDrawSupported == DEVICE_FEATURE_STATE_OPTIONAL)
@@ -165,59 +218,83 @@ RADIENT_STATUS RadientTesseraGeometryPass::Prepare(RadientTesseraGeometryRendere
         RebuildDrawablePassData = true;
     }
 
-    std::array<TEXTURE_FORMAT, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT> RTVFormats{};
-    for (Uint32 TargetIndex = 0; TargetIndex < RadientFrameRenderTargets::GBUFFER_TARGET_COUNT; ++TargetIndex)
-    {
-        ITextureView* const pRTV = Targets.GetGBufferRTV(static_cast<RadientFrameRenderTargets::GBufferTarget>(TargetIndex));
-        if (pRTV == nullptr)
-            return RADIENT_STATUS_OK;
-
-        RTVFormats[TargetIndex] = GetTextureViewFormat(pRTV);
-    }
-
-    const TEXTURE_FORMAT DSVFormat = GetTextureViewFormat(Targets.GetDepthDSV());
+    const bool UseReverseDepth = Targets.GetUseReverseDepth();
     if (m_RTVFormats != RTVFormats ||
         m_DSVFormat != DSVFormat ||
-        m_UseReverseDepth != Targets.GetUseReverseDepth())
+        m_UseReverseDepth != UseReverseDepth)
     {
-        const RADIENT_STATUS Status = CreatePsoCaches(*pRenderer,
-                                                      Renderer.GetBaseRenderFlags(),
-                                                      RTVFormats,
-                                                      DSVFormat,
-                                                      Targets.GetUseReverseDepth());
-        if (RADIENT_FAILED(Status))
-            return Status;
-
+        CreatePsoCaches(*pRenderer,
+                        Renderer.GetBaseRenderFlags(),
+                        absl::MakeConstSpan(RTVFormats).first(NumRenderTargets),
+                        DSVFormat,
+                        UseReverseDepth);
+        m_RTVFormats            = RTVFormats;
+        m_DSVFormat             = DSVFormat;
+        m_UseReverseDepth       = UseReverseDepth;
         RebuildDrawablePassData = true;
     }
+
+    if (!m_DefaultPipeline.PSOCache)
+        return RADIENT_STATUS_OUT_OF_DATE;
 
     SyncDrawablePassData(Renderer, DrawableCache, RebuildDrawablePassData);
     return RADIENT_STATUS_OK;
 }
 
-RADIENT_STATUS RadientTesseraGeometryPass::Execute(RadientTesseraGeometryRenderer&    Renderer,
-                                                   IRenderDevice*                     pDevice,
-                                                   IDeviceContext*                    pContext,
-                                                   IShaderResourceBinding*            pFrameSRB,
-                                                   PBR_Renderer::ALPHA_MODE           AlphaMode,
-                                                   const RadientTesseraDrawableCache& DrawableCache,
-                                                   const RadientFrameRenderTargets&   Targets,
-                                                   RadientTesseraFrameHistory&        FrameHistory)
+// Each Execute shares one mapping and one set of bindings across the selected
+// lists. Only the mapping and pending draws are reset when the buffer fills.
+struct RadientTesseraGeometryPass::DrawContext
+{
+    IDeviceContext* const           pContext;
+    IBuffer* const                  pPrimitiveAttribsCB;
+    const PBR_Renderer::CreateInfo& Settings;
+    RadientTesseraFrameHistory&     FrameHistory;
+    DrawState                       Bindings;
+
+    const Uint32 PrimitiveAttribsMaxSize;
+    const Uint32 ConstantBufferOffsetAlignment;
+    const bool   ShaderVertexIDIncludesDrawOffset;
+    const bool   IsOITLayers;
+
+    const Uint32 PrimitiveArraySize         = std::max(Settings.PrimitiveArraySize, 1u);
+    const Uint64 PrimitiveAttribsRange      = Uint64{PrimitiveAttribsMaxSize} * PrimitiveArraySize;
+    const Uint64 BufferSize                 = pPrimitiveAttribsCB->GetDesc().Size;
+    const bool   UsePreviousDeformationData = FrameHistory.HasCameraHistory();
+
+    MapHelper<Uint8> MappedData{};
+    Uint32           BufferOffset = 0;
+    ExecutionResult  Result{};
+    RadientMatrix4x4 PreviousTransform{};
+    RadientMatrix4x4 SkinnedNodeTransform{};
+
+    struct Deformation
+    {
+        const RadientTesseraSkinAttachment*  pSkin  = nullptr;
+        const RadientTesseraMorphAttachment* pMorph = nullptr;
+    };
+
+    bool           ResolveDeformation(PBR_Renderer::PSO_FLAGS Flags, const DrawableBatchItem& Drawable, Deformation& Data);
+    RADIENT_STATUS WritePrimitiveAttribs(const DrawableBatch& Batch, const DrawableBatchItem& Drawable, const Deformation& Data);
+};
+
+RadientTesseraGeometryPass::ExecutionResult RadientTesseraGeometryPass::Execute(RadientTesseraGeometryRenderer&       Renderer,
+                                                                                IRenderDevice*                        pDevice,
+                                                                                IDeviceContext*                       pContext,
+                                                                                IShaderResourceBinding*               pFrameSRB,
+                                                                                absl::Span<const RadientDrawListType> DrawListTypes,
+                                                                                const RadientTesseraDrawableCache&    DrawableCache,
+                                                                                const RadientFrameRenderTargets&      Targets,
+                                                                                RadientTesseraFrameHistory&           FrameHistory,
+                                                                                const DrawableFilter*                 pFilter)
 {
     if (pDevice == nullptr || pContext == nullptr)
-        return RADIENT_STATUS_OK;
-
-    if (AlphaMode >= PBR_Renderer::ALPHA_MODE_NUM_MODES)
-    {
-        UNEXPECTED("Invalid material alpha mode");
-        return RADIENT_STATUS_INVALID_ARGUMENT;
-    }
+        return ExecutionResult::OK;
 
     PBR_Renderer* const pRenderer = Renderer.GetRenderer();
     if (pRenderer == nullptr)
-        return RADIENT_STATUS_OK;
+        return ExecutionResult::OK;
 
-    if (!m_PbrPSOCache)
+    if (!m_DefaultPipeline.PSOCache)
     {
         const RADIENT_STATUS PrepareStatus = Prepare(Renderer,
                                                      pDevice,
@@ -226,286 +303,397 @@ RADIENT_STATUS RadientTesseraGeometryPass::Execute(RadientTesseraGeometryRendere
                                                      Targets,
                                                      m_DebugView,
                                                      m_EnableIBL);
-        if (RADIENT_FAILED(PrepareStatus))
-            return PrepareStatus;
+        if (PrepareStatus != RADIENT_STATUS_OK)
+            return {PrepareStatus, RADIENT_STATUS_OK};
     }
-    if (!m_PbrPSOCache)
-        return RADIENT_STATUS_OK;
 
-    std::array<ITextureView*, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT> GBufferRTVs{};
-    for (Uint32 TargetIndex = 0; TargetIndex < RadientFrameRenderTargets::GBUFFER_TARGET_COUNT; ++TargetIndex)
+    bool HasBatches = false;
+    for (const RadientDrawListType DrawListType : DrawListTypes)
     {
-        GBufferRTVs[TargetIndex] = Targets.GetGBufferRTV(static_cast<RadientFrameRenderTargets::GBufferTarget>(TargetIndex));
-        if (GBufferRTVs[TargetIndex] == nullptr)
-            return RADIENT_STATUS_OUT_OF_DATE;
+        if (DrawListType >= RadientDrawListType::Count)
+        {
+            UNEXPECTED("Invalid draw list type");
+            return {RADIENT_STATUS_INVALID_ARGUMENT, RADIENT_STATUS_OK};
+        }
+        HasBatches = HasBatches || !m_DrawableBatches[static_cast<size_t>(DrawListType)].empty();
     }
-
-    pContext->SetRenderTargets(RadientFrameRenderTargets::GBUFFER_TARGET_COUNT,
-                               GBufferRTVs.data(),
-                               Targets.GetDepthDSV(),
-                               RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-
-    const OrderedDrawableBatchMap& DrawableBatches = m_DrawableBatches[AlphaMode];
-    if (DrawableBatches.empty())
-        return RADIENT_STATUS_OK;
+    if (!HasBatches)
+        return ExecutionResult::OK;
 
     VERIFY(pFrameSRB != nullptr, "Radient frame SRB is not initialized");
-    if (pFrameSRB == nullptr)
-        return RADIENT_STATUS_INVALID_OPERATION;
-
     IBuffer* const pPrimitiveAttribsCB = pRenderer->GetPBRPrimitiveAttribsCB();
-    if (pPrimitiveAttribsCB == nullptr)
-        return RADIENT_STATUS_INVALID_OPERATION;
+    if (pFrameSRB == nullptr || pPrimitiveAttribsCB == nullptr)
+        return {RADIENT_STATUS_INVALID_OPERATION, RADIENT_STATUS_OK};
 
-    const BufferDesc& PrimitiveAttribsBufferDesc = pPrimitiveAttribsCB->GetDesc();
-    if (PrimitiveAttribsBufferDesc.Usage != USAGE_DYNAMIC)
+    if (pPrimitiveAttribsCB->GetDesc().Usage != USAGE_DYNAMIC)
     {
         UNEXPECTED("Radient primitive attributes buffer must use USAGE_DYNAMIC");
-        return RADIENT_STATUS_INVALID_OPERATION;
+        return {RADIENT_STATUS_INVALID_OPERATION, RADIENT_STATUS_OK};
     }
 
-    const PBR_Renderer::CreateInfo& Settings = pRenderer->GetSettings();
-
-    const Uint32 PrimitiveArraySize      = std::max(Settings.PrimitiveArraySize, 1u);
-    const Uint32 PrimitiveAttribsMaxSize = pRenderer->GetPBRPrimitiveAttribsSize(PBR_Renderer::PSO_FLAG_ALL);
-    const Uint64 PrimitiveAttribsRange   = Uint64{PrimitiveAttribsMaxSize} * PrimitiveArraySize;
-    if (PrimitiveAttribsMaxSize == 0 || PrimitiveAttribsBufferDesc.Size < PrimitiveAttribsRange)
+    const bool  IsOITLayers = m_PassType == PBR_Renderer::RenderPassType::OITLayers;
+    DrawContext Context{
+        pContext,
+        pPrimitiveAttribsCB,
+        pRenderer->GetSettings(),
+        FrameHistory,
+        {pFrameSRB, IsOITLayers ? Targets.GetRWOITLayersSRB() : nullptr},
+        pRenderer->GetPBRPrimitiveAttribsSize(PBR_Renderer::PSO_FLAG_ALL),
+        pDevice->GetAdapterInfo().Buffer.ConstantBufferOffsetAlignment,
+        !pDevice->GetDeviceInfo().IsD3DDevice(),
+        IsOITLayers,
+    };
+    if (Context.PrimitiveAttribsMaxSize == 0 || Context.BufferSize < Context.PrimitiveAttribsRange)
     {
         UNEXPECTED("Radient primitive attributes buffer is too small");
-        return RADIENT_STATUS_INVALID_OPERATION;
+        return {RADIENT_STATUS_INVALID_OPERATION, RADIENT_STATUS_OK};
     }
 
-    const Uint32 PrimitiveAttribsBufferSize    = static_cast<Uint32>(PrimitiveAttribsBufferDesc.Size);
-    const Uint32 ConstantBufferOffsetAlignment = pDevice->GetAdapterInfo().Buffer.ConstantBufferOffsetAlignment;
+    ClearPendingDraws();
+    for (const RadientDrawListType DrawListType : DrawListTypes)
+    {
+        for (const OrderedDrawableBatchMap::value_type& BatchEntry : m_DrawableBatches[static_cast<size_t>(DrawListType)])
+        {
+            const RADIENT_STATUS Status = DrawBatch(Context, BatchEntry.second, pFilter);
+            if (Status != RADIENT_STATUS_OK)
+            {
+                Context.Result.PassStatus = Status;
+                return Context.Result;
+            }
+        }
+    }
 
+    FlushDraws(Context);
+    return Context.Result;
+}
+
+RADIENT_STATUS RadientTesseraGeometryPass::DrawBatch(DrawContext&          Context,
+                                                     const DrawableBatch&  Batch,
+                                                     const DrawableFilter* pFilter)
+{
+    if (!Batch.IsReady(pFilter, Context.Result.DrawStatus))
+        return RADIENT_STATUS_OK;
+
+    // Each batch starts a new primitive array. BeginMultiDraw may flush or
+    // grow m_PendingDraws, so always use the pointer returned by the latest call.
+    PendingDraw* pDraw = nullptr;
+    for (const DrawableBatchItem& Drawable : Batch.Drawables)
+    {
+        if (!Drawable.IsVisible(pFilter))
+        {
+            continue;
+        }
+
+        DrawContext::Deformation Data;
+        if (!Context.ResolveDeformation(Batch.PSOFlags, Drawable, Data))
+        {
+            continue;
+        }
+
+        if (pDraw == nullptr || pDraw->DrawCount == Context.PrimitiveArraySize)
+        {
+            pDraw = BeginMultiDraw(Context, Batch);
+            if (pDraw == nullptr)
+                return RADIENT_STATUS_FAILED;
+        }
+
+        const RADIENT_STATUS Status = Context.WritePrimitiveAttribs(Batch, Drawable, Data);
+        if (Status != RADIENT_STATUS_OK)
+            return Status;
+
+        if (Batch.IsIndexed)
+        {
+            m_MultiDrawIndexedItems.push_back({Drawable.ElementCount, Drawable.FirstLocation, Drawable.BaseVertex});
+        }
+        else
+        {
+            m_MultiDrawItems.push_back({Drawable.ElementCount, Drawable.FirstLocation});
+        }
+        ++pDraw->DrawCount;
+    }
+
+    return RADIENT_STATUS_OK;
+}
+
+bool RadientTesseraGeometryPass::DrawableBatch::IsReady(const DrawableFilter* pFilter, RADIENT_STATUS& DrawStatus) const
+{
+    VERIFY(pPSO != nullptr && pVertexPool != nullptr, "Drawable batch contains invalid shared render state");
+    if (pPSO == nullptr || pVertexPool == nullptr)
+        return false;
+
+    // A failed texture refresh can leave a stale SRB on a published batch.
+    if (RADIENT_FAILED(MaterialSRB.GetPreparationStatus()))
+        return false;
+
+    RADIENT_STATUS Status = GetPipelineStatus(pPSO);
+    if (Status == RADIENT_STATUS_OK)
+    {
+        if (MaterialSRB.GetSRB() != nullptr)
+            return true;
+        Status = RADIENT_STATUS_PENDING;
+    }
+
+    // A blocked batch only affects a filtered pass when a visible item matches.
+    if (pFilter == nullptr || std::any_of(Drawables.begin(), Drawables.end(), [pFilter](const DrawableBatchItem& Drawable) { return Drawable.IsVisible(pFilter); }))
+    {
+        DrawStatus = CombineDependencyStatus(DrawStatus, Status);
+    }
+    return false;
+}
+
+bool RadientTesseraGeometryPass::DrawableBatchItem::IsVisible(const DrawableFilter* pFilter) const noexcept
+{
+    if (pWorldMatrix == nullptr || pEffectiveVisible == nullptr || !*pEffectiveVisible || ElementCount == 0)
+        return false;
+
+    if (pFilter == nullptr)
+        return true;
+
+    constexpr Uint32 BitsPerWord = std::numeric_limits<Uint64>::digits;
+    const Uint32     WordIndex   = DrawableID / BitsPerWord;
+    const Uint64     Bit         = Uint64{1} << (DrawableID % BitsPerWord);
+    const bool       IsMarked    = WordIndex < pFilter->Mask.size() && (pFilter->Mask[WordIndex] & Bit) != 0;
+    return IsMarked == pFilter->IncludeMarked;
+}
+
+bool RadientTesseraGeometryPass::DrawContext::ResolveDeformation(PBR_Renderer::PSO_FLAGS  Flags,
+                                                                 const DrawableBatchItem& Drawable,
+                                                                 Deformation&             Data)
+{
+    if ((Flags & PBR_Renderer::PSO_FLAG_USE_JOINTS) != 0)
+    {
+        Data.pSkin                  = Drawable.pSkinAttachment;
+        const RADIENT_STATUS Status = Data.pSkin != nullptr ?
+            Data.pSkin->SkinData.GetPreparationStatus() :
+            RADIENT_STATUS_INVALID_OPERATION;
+        if (Status != RADIENT_STATUS_OK)
+        {
+            Result.DrawStatus = CombineDependencyStatus(Result.DrawStatus, Status);
+            return false;
+        }
+    }
+
+    if ((Flags & PBR_Renderer::PSO_FLAG_USE_MORPH_TARGETS) == 0)
+        return true;
+
+    Data.pMorph                 = Drawable.pMorphAttachment;
+    const RADIENT_STATUS Status = Data.pMorph != nullptr ?
+        Data.pMorph->MorphData.GetPreparationStatus() :
+        RADIENT_STATUS_INVALID_OPERATION;
+    if (Status == RADIENT_STATUS_OK)
+        return true;
+
+    // Wait for a pending palette to avoid a frame in the undeformed pose.
+    // A terminal failure still allows the undeformed mesh to render.
+    Result.DrawStatus = CombineDependencyStatus(Result.DrawStatus, Status);
+    Data.pMorph       = nullptr;
+    return Status != RADIENT_STATUS_PENDING;
+}
+
+RadientTesseraGeometryPass::PendingDraw* RadientTesseraGeometryPass::BeginMultiDraw(DrawContext& Context, const DrawableBatch& Batch)
+{
+    // One dynamic offset must cover the full shader array, even for a short draw.
+    Context.BufferOffset = AlignUp(Context.BufferOffset, Context.ConstantBufferOffsetAlignment);
+    if (Uint64{Context.BufferOffset} + Context.PrimitiveAttribsRange > Context.BufferSize)
+    {
+        FlushDraws(Context);
+    }
+
+    if (Context.MappedData == nullptr)
+    {
+        Context.MappedData.Map(Context.pContext, Context.pPrimitiveAttribsCB, MAP_WRITE, MAP_FLAG_DISCARD);
+        if (Context.MappedData == nullptr)
+        {
+            UNEXPECTED("Unable to map PBR primitive attributes buffer");
+            return nullptr;
+        }
+    }
+
+    const Uint32 FirstDrawItem = static_cast<Uint32>(Batch.IsIndexed ? m_MultiDrawIndexedItems.size() : m_MultiDrawItems.size());
+    m_PendingDraws.push_back({&Batch, FirstDrawItem, Context.BufferOffset});
+    return &m_PendingDraws.back();
+}
+
+void RadientTesseraGeometryPass::FlushDraws(DrawContext& Context)
+{
+    Context.MappedData.Unmap();
+    const RADIENT_STATUS Status = RenderPendingDraws(Context);
+    Context.Result.PassStatus   = CombineDependencyStatus(Context.Result.PassStatus, Status);
+    ClearPendingDraws();
+    Context.BufferOffset = 0;
+}
+
+void RadientTesseraGeometryPass::ClearPendingDraws()
+{
     m_PendingDraws.clear();
     m_MultiDrawItems.clear();
     m_MultiDrawIndexedItems.clear();
+}
 
-    void*  pMappedPrimitiveData = nullptr;
-    Uint32 AttribsBufferOffset  = 0;
-
-    // D3D vertex IDs omit draw offsets: indexed IDs are raw index values,
-    // and nonindexed IDs start at zero. Other backends include the draw's
-    // base vertex or starting vertex, respectively.
-    const bool     ShaderVertexIDIncludesDrawOffset = !pDevice->GetDeviceInfo().IsD3DDevice();
-    const bool     UsePreviousDeformationData       = FrameHistory.HasCameraHistory();
-    DrawState      State;
-    RADIENT_STATUS Result = RADIENT_STATUS_OK;
-
-    auto RenderPendingDraws = [&]() -> RADIENT_STATUS {
-        if (pMappedPrimitiveData != nullptr)
-        {
-            pContext->UnmapBuffer(pPrimitiveAttribsCB, MAP_WRITE);
-            pMappedPrimitiveData = nullptr;
-        }
-
-        const RADIENT_STATUS Status = this->RenderPendingDraws(pContext, pFrameSRB, State);
-        m_PendingDraws.clear();
-        m_MultiDrawItems.clear();
-        m_MultiDrawIndexedItems.clear();
-        AttribsBufferOffset = 0;
-        return Status;
-    };
-
-    for (const auto& BatchEntry : DrawableBatches)
+RADIENT_STATUS RadientTesseraGeometryPass::DrawContext::WritePrimitiveAttribs(const DrawableBatch&     Batch,
+                                                                              const DrawableBatchItem& Drawable,
+                                                                              const Deformation&       Data)
+{
+    const RadientMatrix4x4* pNodeTransform = Drawable.pWorldMatrix;
+    if (Data.pSkin != nullptr && Data.pSkin->SkeletonToMeshTransform)
     {
-        const DrawableBatch& Batch = BatchEntry.second;
-        VERIFY(Batch.pPSO != nullptr && Batch.pVertexPool != nullptr,
-               "Drawable batch contains invalid shared render state");
-        if (Batch.pPSO == nullptr || Batch.pVertexPool == nullptr)
-            continue;
+        SkinnedNodeTransform = RadientMath::MultiplyMatrices(*Data.pSkin->SkeletonToMeshTransform, *Drawable.pWorldMatrix);
+        pNodeTransform       = &SkinnedNodeTransform;
+    }
 
-        // Pipeline and SRB readiness are shared by the whole batch, so each
-        // potentially expensive query is made once instead of once per drawable.
-        const RADIENT_STATUS PipelineStatus = GetPipelineStatus(Batch.pPSO);
+    void* const  pPrimitiveAttribs = MappedData + BufferOffset;
+    const float4 CustomData{};
 
-        Result = CombineDependencyStatus(Result, PipelineStatus);
-        if (PipelineStatus != RADIENT_STATUS_OK)
-            continue;
-
-        if (Batch.MaterialSRB.GetSRB() == nullptr)
-            continue;
-
-        RadientMatrix4x4 SkinnedNodeTransform;
-
-        Uint32 MultiDrawCount = 0;
-        for (const DrawableBatchItem& Drawable : Batch.Drawables)
+    GLTF_PBR_Renderer::PBRPrimitiveShaderAttribsData AttribsData;
+    AttribsData.PSOFlags       = Batch.PSOFlags;
+    AttribsData.NodeMatrix     = reinterpret_cast<const float4x4*>(pNodeTransform);
+    AttribsData.CustomData     = &CustomData;
+    AttribsData.CustomDataSize = sizeof(CustomData);
+    // Only the main pass advances history, even when its current PSO omits motion vectors.
+    if (!IsOITLayers)
+    {
+        PreviousTransform          = FrameHistory.UpdateDrawableTransform(Drawable.DrawableID, Drawable.Generation, *pNodeTransform);
+        AttribsData.PrevNodeMatrix = reinterpret_cast<const float4x4*>(&PreviousTransform);
+    }
+    if (Data.pSkin != nullptr)
+    {
+        const RadientTesseraSkinData& SkinData = Data.pSkin->SkinData;
+        AttribsData.JointCount                 = SkinData.GetJointCount();
+        AttribsData.FirstJoint                 = SkinData.GetFirstJoint();
+        AttribsData.PrevFirstJoint             = UsePreviousDeformationData ?
+            SkinData.GetPreviousFirstJoint() :
+            SkinData.GetFirstJoint();
+    }
+    if (Data.pMorph != nullptr)
+    {
+        const RadientTesseraMorphData& MorphData     = Data.pMorph->MorphData;
+        const Uint32                   GeometryIndex = Data.pMorph->GeometryIndex;
+        // D3D vertex IDs omit draw offsets. Other backends include the base vertex or starting vertex.
+        AttribsData.MorphTargetVertexOffset = ShaderVertexIDIncludesDrawOffset ? Drawable.BaseVertex : 0;
+        if (!ShaderVertexIDIncludesDrawOffset && !Batch.IsIndexed)
         {
-            if (Drawable.pWorldMatrix == nullptr ||
-                Drawable.pEffectiveVisible == nullptr ||
-                !*Drawable.pEffectiveVisible ||
-                Drawable.ElementCount == 0)
-            {
-                continue;
-            }
+            // D3D nonindexed IDs start at zero, so add FirstElement to
+            // address geometry-local deltas. The shader subtracts this
+            // unsigned offset: BaseVertex - FirstLocation is -FirstElement.
+            AttribsData.MorphTargetVertexOffset = Drawable.BaseVertex - Drawable.FirstLocation;
+        }
+        AttribsData.ActiveMorphTargetCount     = MorphData.GetActiveTargetCount(false);
+        AttribsData.pActiveMorphTargets        = MorphData.GetShaderAttribs(GeometryIndex, false);
+        AttribsData.PrevActiveMorphTargetCount = MorphData.GetActiveTargetCount(UsePreviousDeformationData);
+        AttribsData.pPrevActiveMorphTargets    = MorphData.GetShaderAttribs(GeometryIndex, UsePreviousDeformationData);
+    }
 
-            const RadientTesseraSkinAttachment* pSkinAttachment = nullptr;
-            if ((Batch.PSOFlags & PBR_Renderer::PSO_FLAG_USE_JOINTS) != 0)
-            {
-                pSkinAttachment                 = Drawable.pSkinAttachment;
-                const RADIENT_STATUS SkinStatus = pSkinAttachment != nullptr ?
-                    pSkinAttachment->SkinData.GetPreparationStatus() :
-                    RADIENT_STATUS_INVALID_OPERATION;
-                if (SkinStatus != RADIENT_STATUS_OK)
-                {
-                    Result = CombineDependencyStatus(Result, SkinStatus);
-                    continue;
-                }
-            }
+    void* const pPrimitiveAttribsEnd =
+        GLTF_PBR_Renderer::WritePBRPrimitiveShaderAttribs(
+            pPrimitiveAttribs,
+            AttribsData,
+            !Settings.PackMatrixRowMajor,
+            Settings.UseSkinPreTransform,
+            Settings.VertexPosPackMode,
+            Settings.MaxActiveMorphTargetCount);
+    const Uint32 PrimitiveAttribsSize =
+        static_cast<Uint32>(static_cast<Uint8*>(pPrimitiveAttribsEnd) - static_cast<Uint8*>(pPrimitiveAttribs));
+    if (PrimitiveAttribsSize != Batch.PrimitiveAttribsSize || PrimitiveAttribsSize > PrimitiveAttribsMaxSize)
+    {
+        UNEXPECTED("PBR primitive attributes size is inconsistent with the bound buffer range");
+        return RADIENT_STATUS_INVALID_OPERATION;
+    }
 
-            const RadientTesseraMorphAttachment* pMorphAttachment = nullptr;
-            if ((Batch.PSOFlags & PBR_Renderer::PSO_FLAG_USE_MORPH_TARGETS) != 0)
-            {
-                pMorphAttachment                 = Drawable.pMorphAttachment;
-                const RADIENT_STATUS MorphStatus = pMorphAttachment != nullptr ?
-                    pMorphAttachment->MorphData.GetPreparationStatus() :
-                    RADIENT_STATUS_INVALID_OPERATION;
-                if (MorphStatus != RADIENT_STATUS_OK)
-                {
-                    // Morph failure does not prevent the undeformed primitive
-                    // or unrelated drawables from being rendered.
-                    Result           = CombineDependencyStatus(Result, MorphStatus);
-                    pMorphAttachment = nullptr;
-                }
-            }
+    BufferOffset += PrimitiveAttribsSize;
+    return RADIENT_STATUS_OK;
+}
 
-            if (MultiDrawCount == PrimitiveArraySize)
-                MultiDrawCount = 0;
-
-            if (MultiDrawCount == 0)
-            {
-                AttribsBufferOffset = AlignUp(AttribsBufferOffset, ConstantBufferOffsetAlignment);
-                if (Uint64{AttribsBufferOffset} + PrimitiveAttribsRange > PrimitiveAttribsBufferSize)
-                    Result = CombineDependencyStatus(Result, RenderPendingDraws());
-            }
-
-            const Uint32 PrimitiveAttribsOffset = AttribsBufferOffset;
-
-            if (pMappedPrimitiveData == nullptr)
-            {
-                pContext->MapBuffer(pPrimitiveAttribsCB, MAP_WRITE, MAP_FLAG_DISCARD, pMappedPrimitiveData);
-                if (pMappedPrimitiveData == nullptr)
-                {
-                    UNEXPECTED("Unable to map PBR primitive attributes buffer");
-                    return RADIENT_STATUS_FAILED;
-                }
-            }
-
-            const RadientMatrix4x4* pNodeTransform = Drawable.pWorldMatrix;
-            if (pSkinAttachment != nullptr && pSkinAttachment->SkeletonToMeshTransform)
-            {
-                SkinnedNodeTransform = RadientMath::MultiplyMatrices(*pSkinAttachment->SkeletonToMeshTransform, *Drawable.pWorldMatrix);
-                pNodeTransform       = &SkinnedNodeTransform;
-            }
-
-            void* const            pPrimitiveAttribs = static_cast<Uint8*>(pMappedPrimitiveData) + PrimitiveAttribsOffset;
-            const RadientMatrix4x4 PreviousTransform = FrameHistory.UpdateDrawableTransform(
-                Drawable.DrawableID,
-                Drawable.Generation,
-                *pNodeTransform);
-            const float4x4& NodeTransform     = reinterpret_cast<const float4x4&>(*pNodeTransform);
-            const float4x4& PrevNodeTransform = reinterpret_cast<const float4x4&>(PreviousTransform);
-            const float4    CustomData{};
-
-            GLTF_PBR_Renderer::PBRPrimitiveShaderAttribsData AttribsData;
-            AttribsData.PSOFlags       = Batch.PSOFlags;
-            AttribsData.NodeMatrix     = &NodeTransform;
-            AttribsData.PrevNodeMatrix = &PrevNodeTransform;
-            AttribsData.CustomData     = &CustomData;
-            AttribsData.CustomDataSize = sizeof(CustomData);
-            if (pSkinAttachment != nullptr)
-            {
-                const RadientTesseraSkinData& SkinData = pSkinAttachment->SkinData;
-                AttribsData.JointCount                 = SkinData.GetJointCount();
-                AttribsData.FirstJoint                 = SkinData.GetFirstJoint();
-                AttribsData.PrevFirstJoint             = UsePreviousDeformationData ?
-                    SkinData.GetPreviousFirstJoint() :
-                    SkinData.GetFirstJoint();
-            }
-            if (pMorphAttachment != nullptr)
-            {
-                const RadientTesseraMorphData& MorphData     = pMorphAttachment->MorphData;
-                const Uint32                   GeometryIndex = pMorphAttachment->GeometryIndex;
-                AttribsData.MorphTargetVertexOffset          = ShaderVertexIDIncludesDrawOffset ? Drawable.BaseVertex : 0;
-                if (!ShaderVertexIDIncludesDrawOffset && !Batch.IsIndexed)
-                {
-                    // D3D nonindexed IDs start at zero, so add FirstElement to
-                    // address geometry-local deltas. The shader subtracts this
-                    // unsigned offset: BaseVertex - FirstLocation is -FirstElement.
-                    AttribsData.MorphTargetVertexOffset = Drawable.BaseVertex - Drawable.FirstLocation;
-                }
-                AttribsData.ActiveMorphTargetCount           = MorphData.GetActiveTargetCount(false);
-                AttribsData.pActiveMorphTargets              = MorphData.GetShaderAttribs(GeometryIndex, false);
-                AttribsData.PrevActiveMorphTargetCount       = MorphData.GetActiveTargetCount(UsePreviousDeformationData);
-                AttribsData.pPrevActiveMorphTargets          = MorphData.GetShaderAttribs(GeometryIndex, UsePreviousDeformationData);
-            }
-
-            void* const pPrimitiveAttribsEnd =
-                GLTF_PBR_Renderer::WritePBRPrimitiveShaderAttribs(
-                    pPrimitiveAttribs,
-                    AttribsData,
-                    !Settings.PackMatrixRowMajor,
-                    Settings.UseSkinPreTransform,
-                    Settings.VertexPosPackMode,
-                    Settings.MaxActiveMorphTargetCount);
-            const Uint32 PrimitiveAttribsSize =
-                static_cast<Uint32>(static_cast<Uint8*>(pPrimitiveAttribsEnd) - static_cast<Uint8*>(pPrimitiveAttribs));
-            if (PrimitiveAttribsSize != Batch.PrimitiveAttribsSize || PrimitiveAttribsSize > PrimitiveAttribsMaxSize)
-            {
-                pContext->UnmapBuffer(pPrimitiveAttribsCB, MAP_WRITE);
-                pMappedPrimitiveData = nullptr;
-                UNEXPECTED("PBR primitive attributes size is inconsistent with the bound buffer range");
-                return RADIENT_STATUS_INVALID_OPERATION;
-            }
-
-            Uint32 FirstDrawItem = 0;
-            if (Batch.IsIndexed)
-            {
-                FirstDrawItem = static_cast<Uint32>(m_MultiDrawIndexedItems.size());
-                m_MultiDrawIndexedItems.push_back({
-                    Drawable.ElementCount,
-                    Drawable.FirstLocation,
-                    Drawable.BaseVertex,
-                });
-            }
-            else
-            {
-                FirstDrawItem = static_cast<Uint32>(m_MultiDrawItems.size());
-                m_MultiDrawItems.push_back({
-                    Drawable.ElementCount,
-                    Drawable.FirstLocation,
-                });
-            }
-
-            if (MultiDrawCount == 0)
-            {
-                m_PendingDraws.push_back({&Batch, FirstDrawItem, PrimitiveAttribsOffset, 1});
-            }
-            else
-            {
-                PendingDraw& Pending = m_PendingDraws.back();
-                VERIFY(Pending.pBatch == &Batch && Pending.FirstDrawItem + Pending.DrawCount == FirstDrawItem,
-                       "Pending multi-draw batch is not contiguous");
-                ++Pending.DrawCount;
-            }
-
-            AttribsBufferOffset = PrimitiveAttribsOffset + Batch.PrimitiveAttribsSize;
-            ++MultiDrawCount;
+RADIENT_STATUS RadientTesseraGeometryPass::DrawState::BindBatch(IDeviceContext*      pContext,
+                                                                const DrawableBatch& Batch,
+                                                                Uint32               PrimitiveAttribsOffset)
+{
+    if (pVertexPool != Batch.pVertexPool || VertexBufferMask != Batch.VertexBufferMask)
+    {
+        pVertexPool      = Batch.pVertexPool;
+        VertexBufferMask = Batch.VertexBufferMask;
+        VERIFY(pVertexPool != nullptr, "Pending batch references null vertex pool");
+        if (pVertexPool != nullptr)
+        {
+            BindVertexPool(*pVertexPool, VertexBufferMask, pContext);
         }
     }
 
-    const RADIENT_STATUS RenderStatus = RenderPendingDraws();
-    return CombineDependencyStatus(Result, RenderStatus);
+    if (Batch.IsIndexed && pIndexAllocator != Batch.pIndexAllocator)
+    {
+        // The index buffer cache starts empty for each Execute(). Resolve the current
+        // buffer here so growth does not require rebuilding cached batches.
+        IBuffer* const pIndexBuffer = Batch.pIndexAllocator->GetBuffer();
+        if (pIndexBuffer == nullptr)
+            return RADIENT_STATUS_OUT_OF_DATE;
+
+        pContext->SetIndexBuffer(pIndexBuffer, 0, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        pIndexAllocator = Batch.pIndexAllocator;
+    }
+
+    if (pPSO != Batch.pPSO)
+    {
+        pPSO = Batch.pPSO;
+
+        if (pPSO != nullptr)
+        {
+            pContext->SetPipelineState(pPSO);
+        }
+    }
+
+    if (!PassSRBsCommitted)
+    {
+        pContext->CommitShaderResources(pFrameSRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        if (pRWOITLayersSRB != nullptr)
+        {
+            pContext->CommitShaderResources(pRWOITLayersSRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        }
+        PassSRBsCommitted = true;
+    }
+
+    bool MaterialSRBChanged = false;
+    if (MaterialId != Batch.MaterialId)
+    {
+        MaterialId = Batch.MaterialId;
+
+        IShaderResourceBinding* const pNewMaterialSRB = Batch.MaterialSRB.GetSRB();
+        MaterialSRBChanged                            = pMaterialSRB != pNewMaterialSRB;
+        if (MaterialSRBChanged)
+        {
+            pMaterialSRB          = pNewMaterialSRB;
+            pPrimitiveAttribsVar  = Batch.MaterialSRB.GetPrimitiveAttribsVariable();
+            pMaterialAttribsVar   = Batch.MaterialSRB.GetMaterialAttribsVariable();
+            MaterialAttribsOffset = ~Uint32{0};
+        }
+    }
+
+    if (pPrimitiveAttribsVar == nullptr || pMaterialAttribsVar == nullptr)
+    {
+        UNEXPECTED("Material SRB does not contain the PBR attribute buffer variables");
+        return RADIENT_STATUS_INVALID_OPERATION;
+    }
+
+    // One dynamic offset selects the contiguous primitive array consumed by
+    // the entire multi-draw batch.
+    pPrimitiveAttribsVar->SetBufferOffset(PrimitiveAttribsOffset);
+    if (MaterialAttribsOffset != Batch.MaterialAttribsOffset)
+    {
+        pMaterialAttribsVar->SetBufferOffset(Batch.MaterialAttribsOffset);
+        MaterialAttribsOffset = Batch.MaterialAttribsOffset;
+    }
+    if (MaterialSRBChanged)
+    {
+        pContext->CommitShaderResources(pMaterialSRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
+
+    return RADIENT_STATUS_OK;
 }
 
-RADIENT_STATUS RadientTesseraGeometryPass::RenderPendingDraws(IDeviceContext*         pContext,
-                                                              IShaderResourceBinding* pFrameSRB,
-                                                              DrawState&              State)
+RADIENT_STATUS RadientTesseraGeometryPass::RenderPendingDraws(DrawContext& Context)
 {
     VERIFY(m_NativeMultiDrawSupported != DEVICE_FEATURE_STATE_OPTIONAL,
            "Native multi-draw support has not been initialized");
-    const bool NativeMultiDrawSupported = m_NativeMultiDrawSupported == DEVICE_FEATURE_STATE_ENABLED;
+    const bool            NativeMultiDrawSupported = m_NativeMultiDrawSupported == DEVICE_FEATURE_STATE_ENABLED;
+    IDeviceContext* const pContext                 = Context.pContext;
 
     for (const PendingDraw& Pending : m_PendingDraws)
     {
@@ -515,73 +703,9 @@ RADIENT_STATUS RadientTesseraGeometryPass::RenderPendingDraws(IDeviceContext*   
 
         const DrawableBatch& Batch = *Pending.pBatch;
 
-        if (State.pVertexPool != Batch.pVertexPool || State.VertexBufferMask != Batch.VertexBufferMask)
-        {
-            State.pVertexPool      = Batch.pVertexPool;
-            State.VertexBufferMask = Batch.VertexBufferMask;
-            VERIFY(State.pVertexPool != nullptr, "Pending batch references null vertex pool");
-            if (State.pVertexPool != nullptr)
-                BindVertexPool(*State.pVertexPool, State.VertexBufferMask, pContext);
-        }
-
-        if (Batch.IsIndexed && State.pIndexAllocator != Batch.pIndexAllocator)
-        {
-            // DrawState starts empty for each Execute(). Resolve the current
-            // buffer here so growth does not require rebuilding cached batches.
-            IBuffer* const pIndexBuffer = Batch.pIndexAllocator->GetBuffer();
-            if (pIndexBuffer == nullptr)
-                return RADIENT_STATUS_OUT_OF_DATE;
-
-            pContext->SetIndexBuffer(pIndexBuffer, 0, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-            State.pIndexAllocator = Batch.pIndexAllocator;
-        }
-
-        if (State.pPSO != Batch.pPSO)
-        {
-            State.pPSO = Batch.pPSO;
-
-            if (State.pPSO != nullptr)
-                pContext->SetPipelineState(State.pPSO);
-        }
-
-        if (!State.FrameSRBCommitted)
-        {
-            pContext->CommitShaderResources(pFrameSRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-            State.FrameSRBCommitted = true;
-        }
-
-        bool MaterialSRBChanged = false;
-        if (State.MaterialId != Batch.MaterialId)
-        {
-            State.MaterialId = Batch.MaterialId;
-
-            IShaderResourceBinding* const pMaterialSRB = Batch.MaterialSRB.GetSRB();
-            MaterialSRBChanged                         = State.pMaterialSRB != pMaterialSRB;
-            if (MaterialSRBChanged)
-            {
-                State.pMaterialSRB          = pMaterialSRB;
-                State.pPrimitiveAttribsVar  = Batch.MaterialSRB.GetPrimitiveAttribsVariable();
-                State.pMaterialAttribsVar   = Batch.MaterialSRB.GetMaterialAttribsVariable();
-                State.MaterialAttribsOffset = ~Uint32{0};
-            }
-        }
-
-        if (State.pPrimitiveAttribsVar == nullptr || State.pMaterialAttribsVar == nullptr)
-        {
-            UNEXPECTED("Material SRB does not contain the PBR attribute buffer variables");
-            return RADIENT_STATUS_INVALID_OPERATION;
-        }
-
-        // One dynamic offset selects the contiguous primitive array consumed by
-        // the entire multi-draw batch.
-        State.pPrimitiveAttribsVar->SetBufferOffset(Pending.PrimitiveAttribsOffset);
-        if (State.MaterialAttribsOffset != Batch.MaterialAttribsOffset)
-        {
-            State.pMaterialAttribsVar->SetBufferOffset(Batch.MaterialAttribsOffset);
-            State.MaterialAttribsOffset = Batch.MaterialAttribsOffset;
-        }
-        if (MaterialSRBChanged)
-            pContext->CommitShaderResources(State.pMaterialSRB, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        const RADIENT_STATUS BindStatus = Context.Bindings.BindBatch(pContext, Batch, Pending.PrimitiveAttribsOffset);
+        if (BindStatus != RADIENT_STATUS_OK)
+            return BindStatus;
 
         VERIFY(Pending.DrawCount > 0, "Pending multi-draw batch is empty");
         if (Batch.IsIndexed)
@@ -604,7 +728,9 @@ RADIENT_STATUS RadientTesseraGeometryPass::RenderPendingDraws(IDeviceContext*   
                     const MultiDrawIndexedItem& DrawItem = pDrawItems[DrawIndex];
                     DrawIndexedAttribs          DrawAttrs{DrawItem.NumIndices, Batch.IndexType, DRAW_FLAG_VERIFY_ALL};
                     if (DrawIndex > 0)
+                    {
                         DrawAttrs.Flags |= DRAW_FLAG_DYNAMIC_RESOURCE_BUFFERS_INTACT;
+                    }
                     DrawAttrs.FirstIndexLocation    = DrawItem.FirstIndexLocation;
                     DrawAttrs.BaseVertex            = DrawItem.BaseVertex;
                     DrawAttrs.FirstInstanceLocation = DrawIndex;
@@ -631,13 +757,16 @@ RADIENT_STATUS RadientTesseraGeometryPass::RenderPendingDraws(IDeviceContext*   
                     const MultiDrawItem& DrawItem = pDrawItems[DrawIndex];
                     DrawAttribs          DrawAttrs{DrawItem.NumVertices, DRAW_FLAG_VERIFY_ALL};
                     if (DrawIndex > 0)
+                    {
                         DrawAttrs.Flags |= DRAW_FLAG_DYNAMIC_RESOURCE_BUFFERS_INTACT;
+                    }
                     DrawAttrs.StartVertexLocation   = DrawItem.StartVertexLocation;
                     DrawAttrs.FirstInstanceLocation = DrawIndex;
                     pContext->Draw(DrawAttrs);
                 }
             }
         }
+        Context.Result.RenderedDrawables = true;
     }
 
     return RADIENT_STATUS_OK;
@@ -669,33 +798,46 @@ bool RadientTesseraGeometryPass::DrawableBatchKeyLess::operator()(const Drawable
     return Lhs.IsIndexed < Rhs.IsIndexed;
 }
 
+bool RadientTesseraGeometryPass::ShouldBuildBatches(RadientDrawListType Type) const noexcept
+{
+    // The main pass batches all draw lists. Only blended drawables contribute to OIT layers.
+    // Full rebuilds can skip entire draw lists, while incremental updates check each changed material.
+    return m_PassType == PBR_Renderer::RenderPassType::Main || Type == RadientDrawListType::Transparent;
+}
+
 void RadientTesseraGeometryPass::SyncDrawablePassData(RadientTesseraGeometryRenderer&    Renderer,
                                                       const RadientTesseraDrawableCache& DrawableCache,
                                                       bool                               RebuildAll)
 {
-    if (!m_PbrPSOCache)
+    if (!RebuildAll && DrawableCache.GetDrawableChanges().empty())
         return;
+
+    // When the last blended drawable disappears, discard the entire OIT cache
+    // instead of processing individual changes and retaining the hash table.
+    const size_t BlendCount = DrawableCache.GetDrawList(RadientDrawListType::Transparent).GetItemCount();
+    if (m_PassType == PBR_Renderer::RenderPassType::OITLayers && BlendCount == 0)
+    {
+        ResetDrawablePassData(0);
+        return;
+    }
 
     if (RebuildAll)
     {
-        for (OrderedDrawableBatchMap& Batches : m_DrawableBatches)
-            Batches.clear();
-        m_DrawablePassData.clear();
-
-        const std::array<PBR_Renderer::ALPHA_MODE, 3> AlphaModes =
-            {
-                PBR_Renderer::ALPHA_MODE_OPAQUE,
-                PBR_Renderer::ALPHA_MODE_MASK,
-                PBR_Renderer::ALPHA_MODE_BLEND,
-            };
-
-        for (const PBR_Renderer::ALPHA_MODE AlphaMode : AlphaModes)
+        ResetDrawablePassData(BlendCount);
+        for (size_t Index = 0; Index < m_DrawableBatches.size(); ++Index)
         {
-            for (const RadientDrawItem& DrawItem : DrawableCache.GetDrawList(AlphaMode).GetItems())
+            const RadientDrawListType Type = static_cast<RadientDrawListType>(Index);
+            if (!ShouldBuildBatches(Type))
             {
-                const RadientDrawableSlot* pDrawable = DrawableCache.GetDrawableSlot(DrawItem.DrawableID);
-                if (pDrawable != nullptr)
-                    UpdateDrawablePassData(Renderer, *pDrawable, DrawItem.DrawableID);
+                continue;
+            }
+
+            for (const RadientDrawItem& DrawItem : DrawableCache.GetDrawList(Type).GetItems())
+            {
+                if (const RadientDrawableSlot* pDrawable = DrawableCache.GetDrawableSlot(DrawItem.DrawableID))
+                {
+                    AddDrawablePassData(Renderer, *pDrawable, DrawItem.DrawableID);
+                }
             }
         }
         return;
@@ -703,38 +845,42 @@ void RadientTesseraGeometryPass::SyncDrawablePassData(RadientTesseraGeometryRend
 
     for (const RadientDrawableChange& Change : DrawableCache.GetDrawableChanges())
     {
+        // An updated drawable may no longer belong to this pass.
+        InvalidateDrawablePassData(Change.DrawableID);
         if (Change.Type == RadientDrawableChangeType::Removed)
         {
-            InvalidateDrawablePassData(Change.DrawableID);
             continue;
         }
 
         if (const RadientDrawableSlot* pDrawable = DrawableCache.GetDrawableSlot(Change.DrawableID))
-            UpdateDrawablePassData(Renderer, *pDrawable, Change.DrawableID);
-        else
-            InvalidateDrawablePassData(Change.DrawableID);
+        {
+            AddDrawablePassData(Renderer, *pDrawable, Change.DrawableID);
+        }
+    }
+
+    // Updates remove and reinsert drawables. Only compact after all changes have been applied.
+    if (m_DrawableStorage == DrawableStorage::Sparse)
+    {
+        constexpr size_t MinCapacityToCompact = 1024;
+        constexpr size_t CapacityToSizeRatio  = 8;
+        const size_t     Capacity             = m_SparseDrawablePassData.capacity();
+        if (Capacity >= MinCapacityToCompact && m_SparseDrawablePassData.size() <= (Capacity - 1) / CapacityToSizeRatio)
+        {
+            m_SparseDrawablePassData.rehash(0);
+        }
     }
 }
 
-void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRenderer& Renderer,
-                                                        const RadientDrawableSlot&      Drawable,
-                                                        RadientDrawableID               DrawableID)
+void RadientTesseraGeometryPass::AddDrawablePassData(RadientTesseraGeometryRenderer& Renderer,
+                                                     const RadientDrawableSlot&      Drawable,
+                                                     RadientDrawableID               DrawableID)
 {
     if (DrawableID == InvalidRadientDrawableID)
         return;
 
-    if (DrawableID >= m_DrawablePassData.size())
-        m_DrawablePassData.resize(static_cast<size_t>(DrawableID) + 1);
-
-    InvalidateDrawablePassData(DrawableID);
-
-    DrawablePassData&   PassData  = m_DrawablePassData[DrawableID];
     PBR_Renderer* const pRenderer = Renderer.GetRenderer();
     if (pRenderer == nullptr || !Drawable.MaterialData)
-    {
-        PassData = {};
         return;
-    }
 
     const RadientTesseraMaterialData&   TesseraMaterialData = *Drawable.MaterialData;
     const RADIENT_MATERIAL_SURFACE_MODE SurfaceMode         = TesseraMaterialData.GetSurfaceMode();
@@ -744,6 +890,8 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
         return;
     }
     const PBR_Renderer::ALPHA_MODE AlphaMode = ToPBRAlphaMode(SurfaceMode);
+    if (!ShouldBuildBatches(Drawable.DrawListType))
+        return;
 
     PBR_Renderer::PSO_FLAGS       PSOFlags        = Drawable.VertexAttribFlags | TesseraMaterialData.GetMaterialPSOFlags();
     RadientTesseraSkinAttachment* pSkinAttachment = nullptr;
@@ -768,12 +916,31 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
         pMorphAttachment = Drawable.pMorphAttachment;
         PSOFlags |= PBR_Renderer::PSO_FLAG_USE_MORPH_TARGETS;
     }
+
+    // Debug views that bypass OIT still render into the transparent pass targets.
+    PBR_Renderer::ALPHA_MODE PSOAlphaMode = AlphaMode;
+    if (AlphaMode == PBR_Renderer::ALPHA_MODE_BLEND &&
+        ShouldBypassOIT(m_DebugView) &&
+        pRenderer->GetSettings().OITLayerCount > 0)
+    {
+        PSOAlphaMode = PBR_Renderer::ALPHA_MODE_OPAQUE;
+    }
+    const PipelineConfig& Pipeline = m_PassType == PBR_Renderer::RenderPassType::Main && AlphaMode == PBR_Renderer::ALPHA_MODE_BLEND ?
+        m_TransparentPipeline :
+        m_DefaultPipeline;
     PSOFlags |=
         PBR_Renderer::PSO_FLAG_USE_TEXTURE_ATLAS |
         PBR_Renderer::PSO_FLAG_ENABLE_TEXCOORD_TRANSFORM |
-        PBR_Renderer::PSO_FLAG_COMPUTE_MOTION_VECTORS |
         PBR_Renderer::PSO_FLAG_CONVERT_OUTPUT_TO_SRGB |
         PBR_Renderer::PSO_FLAG_USE_LIGHTS;
+
+    // The debug view visualizes motion vectors in the scene color output.
+    constexpr PBR_Renderer::PSO_FLAGS MotionVectorOutput =
+        RadientTesseraGeometryRenderer::GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_MOTION_VECTOR);
+    if ((Pipeline.OutputFlags & MotionVectorOutput) != 0 || m_DebugView == PBR_Renderer::DebugViewType::MotionVectors)
+    {
+        PSOFlags |= PBR_Renderer::PSO_FLAG_COMPUTE_MOTION_VECTORS;
+    }
     if (m_EnableIBL)
         PSOFlags |= PBR_Renderer::PSO_FLAG_USE_IBL;
     PSOFlags &= m_RenderFlags;
@@ -783,23 +950,25 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
     const RadientTesseraBufferAllocation& MaterialBufferAllocation =
         TesseraMaterialData.GetMaterialBufferAllocation();
     if (!MaterialSRB || !MaterialBufferAllocation)
-    {
-        PassData = {};
         return;
-    }
     const PBR_Renderer::StaticShaderTextureIdsArrayType& ShaderTextureIds =
         TesseraMaterialData.GetShaderTextureIds();
 
     const PBR_Renderer::PSOKey PsoKey{
-        PBR_Renderer::RenderPassType::Main,
-        PSOFlags,
-        AlphaMode,
+        m_PassType,
+        PSOFlags | Pipeline.OutputFlags,
+        PSOAlphaMode,
         TesseraMaterialData.IsDoubleSided() ? CULL_MODE_NONE : CULL_MODE_BACK,
         m_DebugView,
         PBR_Renderer::LoadingAnimationMode::None,
         0,
         &ShaderTextureIds,
     };
+    if (m_PassType == PBR_Renderer::RenderPassType::OITLayers)
+    {
+        // Layer collection strips flags that affect primitive packing.
+        PSOFlags = PsoKey.GetFlags();
+    }
 
     PBR_Renderer::PsoCacheAccessor::GET_FLAGS GetFlags =
         PBR_Renderer::PsoCacheAccessor::GET_FLAG_CREATE_IF_NULL;
@@ -808,7 +977,7 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
         GetFlags |= PBR_Renderer::PsoCacheAccessor::GET_FLAG_ASYNC_COMPILE;
     }
 
-    IPipelineState* const pPSO = m_PbrPSOCache.Get(PsoKey, GetFlags);
+    IPipelineState* const pPSO = Pipeline.PSOCache.Get(PsoKey, GetFlags);
     if (pPSO == nullptr || Drawable.pVertexPool == nullptr ||
         (Drawable.IsIndexed && Drawable.pIndexAllocator == nullptr))
     {
@@ -826,7 +995,7 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
         Drawable.IsIndexed,
     };
 
-    OrderedDrawableBatchMap& Batches      = m_DrawableBatches[AlphaMode];
+    OrderedDrawableBatchMap& Batches      = m_DrawableBatches[static_cast<size_t>(Drawable.DrawListType)];
     auto                     InsertResult = Batches.emplace(BatchKey, DrawableBatch{});
     DrawableBatch&           Batch        = InsertResult.first->second;
     if (InsertResult.second)
@@ -860,9 +1029,7 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
     VERIFY(Batch.Drawables.size() < (std::numeric_limits<Uint32>::max)(),
            "Drawable batch contains too many items");
 
-    PassData.AlphaMode      = AlphaMode;
-    PassData.BatchKey       = BatchKey;
-    PassData.BatchItemIndex = static_cast<Uint32>(Batch.Drawables.size());
+    StoreDrawablePassData(DrawableID, {Drawable.DrawListType, BatchKey, static_cast<Uint32>(Batch.Drawables.size())});
 
     Batch.Drawables.push_back({
         Drawable.pWorldMatrix,
@@ -879,88 +1046,174 @@ void RadientTesseraGeometryPass::UpdateDrawablePassData(RadientTesseraGeometryRe
     });
 }
 
-void RadientTesseraGeometryPass::InvalidateDrawablePassData(RadientDrawableID DrawableID)
+void RadientTesseraGeometryPass::ResetDrawablePassData(size_t SparseReserveCount)
 {
-    if (DrawableID < m_DrawablePassData.size())
+    for (OrderedDrawableBatchMap& Batches : m_DrawableBatches)
     {
-        DrawablePassData& PassData = m_DrawablePassData[DrawableID];
-        if (PassData.BatchItemIndex != InvalidBatchItemIndex)
-        {
-            VERIFY(PassData.AlphaMode < PBR_Renderer::ALPHA_MODE_NUM_MODES, "Drawable has an invalid alpha mode");
-            if (PassData.AlphaMode < PBR_Renderer::ALPHA_MODE_NUM_MODES)
-            {
-                OrderedDrawableBatchMap& Batches = m_DrawableBatches[PassData.AlphaMode];
-                const auto               It      = Batches.find(PassData.BatchKey);
-                VERIFY(It != Batches.end(), "Drawable batch is missing");
-                if (It != Batches.end())
-                {
-                    std::vector<DrawableBatchItem>& Drawables = It->second.Drawables;
-                    VERIFY(PassData.BatchItemIndex < Drawables.size() &&
-                               Drawables[PassData.BatchItemIndex].DrawableID == DrawableID,
-                           "Drawable batch index is invalid");
-                    if (PassData.BatchItemIndex < Drawables.size())
-                    {
-                        const size_t LastItemIndex = Drawables.size() - 1;
-                        if (PassData.BatchItemIndex != LastItemIndex)
-                        {
-                            Drawables[PassData.BatchItemIndex] = std::move(Drawables.back());
+        Batches.clear();
+    }
 
-                            const RadientDrawableID MovedDrawableID = Drawables[PassData.BatchItemIndex].DrawableID;
-                            VERIFY(MovedDrawableID < m_DrawablePassData.size(), "Moved drawable has an invalid ID");
-                            if (MovedDrawableID < m_DrawablePassData.size())
-                                m_DrawablePassData[MovedDrawableID].BatchItemIndex = PassData.BatchItemIndex;
-                        }
-                        Drawables.pop_back();
-                    }
+    if (m_DrawableStorage == DrawableStorage::Dense)
+    {
+        m_DenseDrawablePassData.clear();
+        return;
+    }
 
-                    if (Drawables.empty())
-                        Batches.erase(It);
-                }
-            }
-        }
-        PassData = {};
+    m_SparseDrawablePassData.clear();
+    if (SparseReserveCount == 0)
+    {
+        m_SparseDrawablePassData.rehash(0);
+    }
+    else
+    {
+        m_SparseDrawablePassData.reserve(SparseReserveCount);
     }
 }
 
-RADIENT_STATUS RadientTesseraGeometryPass::CreatePsoCaches(PBR_Renderer&                                                                      Renderer,
-                                                           PBR_Renderer::PSO_FLAGS                                                            BaseRenderFlags,
-                                                           const std::array<TEXTURE_FORMAT, RadientFrameRenderTargets::GBUFFER_TARGET_COUNT>& RTVFormats,
-                                                           TEXTURE_FORMAT                                                                     DSVFormat,
-                                                           bool                                                                               UseReverseDepth)
+void RadientTesseraGeometryPass::StoreDrawablePassData(RadientDrawableID DrawableID, const DrawablePassData& PassData)
 {
-    for (TEXTURE_FORMAT RTVFormat : RTVFormats)
+    if (m_DrawableStorage == DrawableStorage::Sparse)
     {
-        if (RTVFormat == TEX_FORMAT_UNKNOWN)
-            return RADIENT_STATUS_INVALID_ARGUMENT;
+        m_SparseDrawablePassData.emplace(DrawableID, PassData);
+        return;
     }
 
+    if (DrawableID >= m_DenseDrawablePassData.size())
+    {
+        m_DenseDrawablePassData.resize(static_cast<size_t>(DrawableID) + 1);
+    }
+    m_DenseDrawablePassData[DrawableID] = PassData;
+}
+
+void RadientTesseraGeometryPass::InvalidateDrawablePassData(RadientDrawableID DrawableID)
+{
+    if (m_DrawableStorage == DrawableStorage::Sparse)
+    {
+        const auto It = m_SparseDrawablePassData.find(DrawableID);
+        if (It != m_SparseDrawablePassData.end())
+        {
+            RemoveDrawableFromBatch(DrawableID, It->second);
+            m_SparseDrawablePassData.erase(It);
+        }
+    }
+    else if (DrawableID < m_DenseDrawablePassData.size())
+    {
+        DrawablePassData& PassData = m_DenseDrawablePassData[DrawableID];
+        if (PassData.BatchItemIndex != InvalidBatchItemIndex)
+        {
+            RemoveDrawableFromBatch(DrawableID, PassData);
+            PassData = {};
+        }
+    }
+}
+
+void RadientTesseraGeometryPass::UpdateBatchItemIndex(RadientDrawableID DrawableID, Uint32 Index)
+{
+    if (m_DrawableStorage == DrawableStorage::Sparse)
+    {
+        const auto It = m_SparseDrawablePassData.find(DrawableID);
+        VERIFY(It != m_SparseDrawablePassData.end(), "Moved drawable is missing");
+        if (It != m_SparseDrawablePassData.end())
+        {
+            It->second.BatchItemIndex = Index;
+        }
+    }
+    else
+    {
+        VERIFY(DrawableID < m_DenseDrawablePassData.size(), "Moved drawable has an invalid ID");
+        if (DrawableID < m_DenseDrawablePassData.size())
+        {
+            m_DenseDrawablePassData[DrawableID].BatchItemIndex = Index;
+        }
+    }
+}
+
+void RadientTesseraGeometryPass::RemoveDrawableFromBatch(RadientDrawableID DrawableID, const DrawablePassData& PassData)
+{
+    VERIFY(PassData.DrawListType < RadientDrawListType::Count, "Drawable has an invalid draw list type");
+    if (PassData.DrawListType >= RadientDrawListType::Count)
+        return;
+
+    OrderedDrawableBatchMap& Batches = m_DrawableBatches[static_cast<size_t>(PassData.DrawListType)];
+    const auto               It      = Batches.find(PassData.BatchKey);
+    VERIFY(It != Batches.end(), "Drawable batch is missing");
+    if (It == Batches.end())
+        return;
+
+    std::vector<DrawableBatchItem>& Drawables = It->second.Drawables;
+    const Uint32                    Index     = PassData.BatchItemIndex;
+    VERIFY(Index < Drawables.size() && Drawables[Index].DrawableID == DrawableID, "Drawable batch index is invalid");
+    if (Index >= Drawables.size())
+        return;
+
+    if (Index != Drawables.size() - 1)
+    {
+        Drawables[Index] = std::move(Drawables.back());
+        UpdateBatchItemIndex(Drawables[Index].DrawableID, Index);
+    }
+    Drawables.pop_back();
+
+    if (Drawables.empty())
+    {
+        Batches.erase(It);
+    }
+}
+
+void RadientTesseraGeometryPass::CreatePsoCaches(PBR_Renderer&                    Renderer,
+                                                 PBR_Renderer::PSO_FLAGS          BaseRenderFlags,
+                                                 absl::Span<const TEXTURE_FORMAT> RTVFormats,
+                                                 TEXTURE_FORMAT                   DSVFormat,
+                                                 bool                             UseReverseDepth)
+{
+    const bool           IsMainPass     = m_PassType == PBR_Renderer::RenderPassType::Main;
+    const bool           IsVulkanDevice = Renderer.GetDevice()->GetDeviceInfo().IsVulkanDevice();
     GraphicsPipelineDesc GraphicsDesc;
-    GraphicsDesc.NumRenderTargets = RadientFrameRenderTargets::GBUFFER_TARGET_COUNT;
-    for (Uint32 TargetIndex = 0; TargetIndex < RadientFrameRenderTargets::GBUFFER_TARGET_COUNT; ++TargetIndex)
+    GraphicsDesc.NumRenderTargets = static_cast<Uint8>(RTVFormats.size());
+    for (Uint32 TargetIndex = 0; TargetIndex < GraphicsDesc.NumRenderTargets; ++TargetIndex)
+    {
         GraphicsDesc.RTVFormats[TargetIndex] = RTVFormats[TargetIndex];
-    GraphicsDesc.DSVFormat                  = DSVFormat;
-    GraphicsDesc.DepthStencilDesc.DepthFunc = UseReverseDepth ? COMPARISON_FUNC_GREATER : COMPARISON_FUNC_LESS;
+    }
+    GraphicsDesc.DSVFormat                    = DSVFormat;
+    GraphicsDesc.DepthStencilDesc.DepthEnable = DSVFormat != TEX_FORMAT_UNKNOWN;
+    GraphicsDesc.DepthStencilDesc.DepthFunc   = UseReverseDepth ? COMPARISON_FUNC_GREATER : COMPARISON_FUNC_LESS;
 
     GraphicsDesc.PrimitiveTopology                    = PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     GraphicsDesc.RasterizerDesc.FrontCounterClockwise = true;
 
-    m_PbrPSOCache = Renderer.GetPsoCacheAccessor(GraphicsDesc);
+    // The fragment shader omits disabled outputs on every backend. Vulkan preserves the corresponding
+    // attachments with full write masks. Using different masks on Vulkan would require independentBlend.
+    if (IsMainPass && !IsVulkanDevice)
+    {
+        SetGBufferWriteMasks(GraphicsDesc, m_OutputFlags);
+    }
+
+    m_DefaultPipeline = {Renderer.GetPsoCacheAccessor(GraphicsDesc), m_OutputFlags};
+    m_RenderFlags     = BaseRenderFlags;
+    if (!IsMainPass)
+        return;
+
+    // Conventional blending writes foreground depth and motion. OIT accumulates color only.
+    static_assert(RadientFrameRenderTargets::GBUFFER_TARGET_SCENE_COLOR == 0 && RadientFrameRenderTargets::GBUFFER_TARGET_MOTION_VECTOR == 1);
+    const bool           UseOIT    = Renderer.GetSettings().OITLayerCount > 0;
+    GraphicsPipelineDesc BlendDesc = GraphicsDesc;
+    BlendDesc.NumRenderTargets     = UseOIT ? 1 : 2;
+    for (Uint32 Index = BlendDesc.NumRenderTargets; Index < GraphicsDesc.NumRenderTargets; ++Index)
+    {
+        BlendDesc.RTVFormats[Index] = TEX_FORMAT_UNKNOWN;
+    }
+    PBR_Renderer::PSO_FLAGS BlendOutputs = RadientTesseraGeometryRenderer::GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_SCENE_COLOR);
+    if (!UseOIT)
+    {
+        BlendOutputs |= RadientTesseraGeometryRenderer::GetOutputFlag(RadientFrameRenderTargets::GBUFFER_TARGET_MOTION_VECTOR);
+    }
+    m_TransparentPipeline = {Renderer.GetPsoCacheAccessor(BlendDesc), m_OutputFlags & BlendOutputs};
 
     GraphicsDesc.RasterizerDesc.FillMode = FILL_MODE_WIREFRAME;
     m_WireframePSOCache                  = Renderer.GetPsoCacheAccessor(GraphicsDesc);
-
-    m_RenderFlags = BaseRenderFlags;
     if (RequiresOutputSRGBConversion(RTVFormats[RadientFrameRenderTargets::GBUFFER_TARGET_SCENE_COLOR]))
+    {
         m_RenderFlags |= PBR_Renderer::PSO_FLAG_CONVERT_OUTPUT_TO_SRGB;
-
-    m_RTVFormats      = RTVFormats;
-    m_DSVFormat       = DSVFormat;
-    m_UseReverseDepth = UseReverseDepth;
-    for (OrderedDrawableBatchMap& Batches : m_DrawableBatches)
-        Batches.clear();
-    m_DrawablePassData.clear();
-
-    return RADIENT_STATUS_OK;
+    }
 }
 
 } // namespace Diligent

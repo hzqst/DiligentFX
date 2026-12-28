@@ -35,7 +35,9 @@
 #include "../../../../DiligentCore/Common/interface/RefCntAutoPtr.hpp"
 #include "../../../../DiligentCore/Common/interface/BasicMath.hpp"
 
+#include "PostFXDepthPyramidBuilder.hpp"
 #include "PostFXRenderTechnique.hpp"
+#include "PostFXTextureCache.hpp"
 
 namespace Diligent
 {
@@ -54,6 +56,26 @@ public:
         FEATURE_FLAG_REVERSED_DEPTH       = 1u << 0u,
         FEATURE_FLAG_HALF_PRECISION_DEPTH = 1u << 1u,
         FEATURE_FLAG_TEMPORAL_UPSCALING   = 1u << 2u,
+    };
+
+    /// Shared inputs consumed by post-processing effects.
+    enum RESOURCE_FLAGS : Uint32
+    {
+        RESOURCE_NONE              = 0u,
+        RESOURCE_BLUE_NOISE        = 1u << 0u,
+        RESOURCE_REPROJECTED_DEPTH = 1u << 1u,
+        RESOURCE_CLOSEST_MOTION    = 1u << 2u,
+        RESOURCE_PREVIOUS_DEPTH    = 1u << 3u,
+
+        /// Populate mip zero of an existing full-resolution R32_FLOAT depth pyramid.
+        /// The effect builds the remaining mips using its own filter.
+        RESOURCE_DEPTH_PYRAMID = 1u << 4u,
+
+        RESOURCE_ALL = (RESOURCE_BLUE_NOISE |
+                        RESOURCE_REPROJECTED_DEPTH |
+                        RESOURCE_CLOSEST_MOTION |
+                        RESOURCE_PREVIOUS_DEPTH |
+                        RESOURCE_DEPTH_PYRAMID)
     };
 
     struct FrameDesc
@@ -76,13 +98,13 @@ public:
         /// Device context that will record the rendering commands.
         IDeviceContext* pDeviceContext = nullptr;
 
-        /// Current depth buffer
+        /// Current depth buffer for reprojection, the depth pyramid and closest motion.
         ITextureView* pCurrDepthBufferSRV = nullptr;
 
-        /// Previous depth buffer
+        /// Previous depth buffer. Pass null to retain the depth saved by StoreDepthHistory().
         ITextureView* pPrevDepthBufferSRV = nullptr;
 
-        /// Shader resource view of the motion vectors.
+        /// Motion vectors. Pass null to skip computing closest motion.
         ITextureView* pMotionVectorsSRV = nullptr;
 
         /// Current camera settings
@@ -132,12 +154,37 @@ public:
 public:
     PostFXContext(IRenderDevice* pDevice, const CreateInfo& CI);
 
+    PostFXContext(const PostFXContext&) = delete;
+    PostFXContext& operator=(const PostFXContext&) = delete;
+
+    PostFXContext(PostFXContext&&) = default;
+    PostFXContext& operator=(PostFXContext&&) = default;
+
     ~PostFXContext();
 
-    void PrepareResources(IRenderDevice* pDevice, const FrameDesc& Desc, FEATURE_FLAGS FeatureFlags);
+    /// Request the union of inputs needed by all stages of this frame.
+    void PrepareResources(IRenderDevice* pDevice, const FrameDesc& Desc, FEATURE_FLAGS FeatureFlags, RESOURCE_FLAGS RequiredResources = RESOURCE_ALL);
 
+    /// Runs all requested passes in one stage. For multiple stages, use BeginFrame() and EnsureResources().
     void Execute(const RenderAttributes& RenderAttribs);
 
+    /// Updates the camera and prepares the requested pipelines without drawing.
+    /// Call after PrepareResources() and before EnsureResources() or StoreDepthHistory() each frame.
+    /// Execute() calls BeginFrame() automatically.
+    void BeginFrame(const RenderAttributes& RenderAttribs);
+
+    /// Computes only the requested inputs that have not yet been produced this frame.
+    void EnsureResources(const RenderAttributes& RenderAttribs, RESOURCE_FLAGS Resources);
+
+    /// Invalidates inputs affected by subsequent rendering, e.g. changes to depth or motion.
+    /// Invalidate RESOURCE_REPROJECTED_DEPTH and RESOURCE_CLOSEST_MOTION after writing to
+    /// scene depth in place. This also invalidates the base of the shared depth pyramid.
+    void InvalidateResources(RESOURCE_FLAGS Resources);
+
+    /// Saves depth for subsequent temporal passes. Call before modifying the source depth buffer.
+    void StoreDepthHistory(IDeviceContext* pContext, ITextureView* pDepthSRV);
+
+    /// Returns false after a configuration change until BeginFrame() confirms the requested pipelines are ready.
     bool IsPSOsReady() const;
 
     SHADER_COMPILE_FLAGS GetShaderCompileFlags(bool CompileAsynchronously) const;
@@ -169,11 +216,26 @@ public:
         return m_FrameDesc;
     }
 
+    /// Request intermediate resources after PrepareResources().
+    PostFXTextureCache&  GetTextureCache() { return m_TextureCache; }
+    PostFXMipChainCache& GetMipChainCache() { return m_MipChainCache; }
+
     void ClearRenderTarget(const TextureOperationAttribs& Attribs, ITexture* pTexture, float ClearColor[]);
 
     void CopyTextureDepth(const TextureOperationAttribs& Attribs, ITextureView* pSRV, ITextureView* pRTV);
 
     void CopyTextureColor(const TextureOperationAttribs& attribs, ITextureView* pSRV, ITextureView* pRTV);
+
+    /// Build a filtered depth pyramid, optionally filtering another target alongside it.
+    void BuildDepthPyramid(const TextureOperationAttribs&           Attribs,
+                           ITextureView*                            pDepthSRV,
+                           const PostFXRenderTechnique&             Filter,
+                           Uint32                                   MipCount,
+                           const PostFXDepthPyramidBuilder::Target& Depth,
+                           const PostFXDepthPyramidBuilder::Target* pFirstTarget = nullptr)
+    {
+        m_DepthPyramidBuilder.Build(*this, Attribs.pDevice, Attribs.pDeviceContext, pDepthSRV, Filter, MipCount, Depth, pFirstTarget);
+    }
 
 private:
     using RenderTechnique  = PostFXRenderTechnique;
@@ -193,11 +255,7 @@ private:
 
     enum RESOURCE_IDENTIFIER : Uint32
     {
-        RESOURCE_IDENTIFIER_INPUT_CURR_DEPTH = 0,
-        RESOURCE_IDENTIFIER_INPUT_PREV_DEPTH,
-        RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS,
-        RESOURCE_IDENTIFIER_INPUT_LAST = RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS,
-        RESOURCE_IDENTIFIER_CONSTANT_BUFFER,
+        RESOURCE_IDENTIFIER_CONSTANT_BUFFER = 0,
         RESOURCE_IDENTIFIER_INDEX_BUFFER_INTERMEDIATE,
         RESOURCE_IDENTIFIER_SOBOL_BUFFER,
         RESOURCE_IDENTIFIER_SCRAMBLING_TILE_BUFFER,
@@ -209,15 +267,13 @@ private:
         RESOURCE_IDENTIFIER_COUNT
     };
 
+    void PrepareBlueNoiseResources(IRenderDevice* pDevice);
+
     bool PrepareShadersAndPSO(const RenderAttributes& RenderAttribs, FEATURE_FLAGS FeatureFlags);
 
     void ComputeBlueNoiseTexture(const RenderAttributes& RenderAttribs);
-
-    void ComputeReprojectedDepth(const RenderAttributes& RenderAttribs);
-
-    void ComputeClosestMotion(const RenderAttributes& RenderAttribs);
-
-    void ComputePreviousDepth(const RenderAttributes& RenderAttribs);
+    void ComputeReprojectedDepth(IDeviceContext* pContext, ITextureView* pDepthSRV, ITextureView* pMipZeroRTV);
+    void ComputeClosestMotion(IDeviceContext* pContext, ITextureView* pDepthSRV, ITextureView* pMotionVectorsSRV);
 
     RenderTechnique& GetRenderTechnique(RENDER_TECH RenderTech, FEATURE_FLAGS FeatureFlags, TEXTURE_FORMAT TextureFormat);
 
@@ -252,7 +308,10 @@ private:
 
     std::unordered_map<RenderTechniqueKey, RenderTechnique, RenderTechniqueKey::Hasher> m_RenderTech;
 
-    ResourceRegistry m_Resources{RESOURCE_IDENTIFIER_COUNT};
+    ResourceRegistry          m_Resources{RESOURCE_IDENTIFIER_COUNT};
+    PostFXTextureCache        m_TextureCache;
+    PostFXMipChainCache       m_MipChainCache;
+    PostFXDepthPyramidBuilder m_DepthPyramidBuilder;
 
     FrameDesc               m_FrameDesc         = {};
     SupportedDeviceFeatures m_SupportedFeatures = {};
@@ -261,10 +320,13 @@ private:
     RefCntAutoPtr<IShader> m_pVSCopyTexture;
     RefCntAutoPtr<IShader> m_pPSCopyTexture;
 
-    FEATURE_FLAGS m_FeatureFlags = FEATURE_FLAG_NONE;
-    CreateInfo    m_Settings;
+    FEATURE_FLAGS  m_FeatureFlags      = FEATURE_FLAG_NONE;
+    RESOURCE_FLAGS m_RequiredResources = RESOURCE_NONE;
+    RESOURCE_FLAGS m_ValidResources    = RESOURCE_NONE;
+    CreateInfo     m_Settings;
 };
 
 DEFINE_FLAG_ENUM_OPERATORS(PostFXContext::FEATURE_FLAGS)
+DEFINE_FLAG_ENUM_OPERATORS(PostFXContext::RESOURCE_FLAGS)
 
 } // namespace Diligent

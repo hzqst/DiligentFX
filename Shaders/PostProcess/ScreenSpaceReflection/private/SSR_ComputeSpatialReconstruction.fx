@@ -43,7 +43,7 @@ float LoadRoughness(int2 PixelCoord)
 
 float3 LoadNormalWS(int2 PixelCoord)
 {
-    return g_TextureNormal.Load(int3(PixelCoord, 0));
+    return DecodePostFXNormal(g_TextureNormal.Load(int3(PixelCoord, 0)));
 }
 
 float LoadDepth(int2 PixelCoord)
@@ -68,7 +68,8 @@ float2 ComputeWeightRayLength(int2 PixelCoord, float3 V, float3 N, float Roughne
     else
     {
         float3 RayDirection = RayDirectionPDF.xyz / RayLength;
-        float PDF = RayDirectionPDF.w;
+        // The intersection pass stores the inverse square root of the PDF in FP16.
+        float InvPDF = RayDirectionPDF.w * RayDirectionPDF.w;
         float AlphaRoughness = Roughness * Roughness;
 
         float3 L = RayDirection;
@@ -81,7 +82,7 @@ float2 ComputeWeightRayLength(int2 PixelCoord, float3 V, float3 N, float Roughne
         float D = NormalDistribution_GGX(NdotH, AlphaRoughness);
         float LocalBRDF = Vis * D * NdotL;
         LocalBRDF *= Weight;
-        return float2(max(LocalBRDF / max(PDF, 1e-5), 1e-6), RayLength);
+        return float2(max(LocalBRDF * InvPDF, 1e-6), RayLength);
     }
 }
 
@@ -99,10 +100,23 @@ void ComputeWeightedVariance(inout PixelAreaStatistic Stat, float4 SampleColor, 
     Stat.Variance += Weight * (Value - PrevMean) * (Value - Stat.Mean);
 }
 
-float ComputeResolvedDepth(float3 PositionWS, float SurfaceHitDistance)
+float ComputeResolvedDepth(float3 PositionWS, float SurfaceDepth, float SurfaceHitDistance)
 {
-    float CameraSurfaceDistance = distance(g_Camera.f4Position.xyz, PositionWS);
-    return CameraZToDepth(CameraSurfaceDistance + SurfaceHitDistance, g_Camera.mProj);
+    if (MATRIX_ELEMENT(g_Camera.mProj, 3, 3) != 0.0)
+    {
+        // Orthographic depth is linear in view-space Z. Extend the virtual point
+        // along the camera axis using the signed depth scale for reversed Z.
+        float DepthScale = MATRIX_ELEMENT(g_Camera.mProj, 2, 2) * F3NDC_XYZ_TO_UVD_SCALE.z;
+        return SurfaceDepth + SurfaceHitDistance * DepthScale;
+    }
+    else
+    {
+        // Along a perspective ray, view-space Z scales in proportion to the distance from the camera.
+        float SurfaceZ              = DepthToCameraZ(SurfaceDepth, g_Camera.mProj);
+        float CameraSurfaceDistance = distance(g_Camera.f4Position.xyz, PositionWS);
+        float HitZ                  = SurfaceZ * (1.0 + SurfaceHitDistance / CameraSurfaceDistance);
+        return CameraZToDepth(HitZ, g_Camera.mProj);
+    }
 }
 
 float3 ScreenSpaceToWorldSpace(float3 ScreenCoordUV)
@@ -128,9 +142,11 @@ PSOutput ComputeSpatialReconstructionPS(in FullScreenTriangleVSOutput VSOut)
     int2   PixelCoord = int2(Position.xy);
     
     float2 ScreenCoordUV = Position.xy * g_Camera.f4ViewportSize.zw;
-    float3 PositionWS = ScreenSpaceToWorldSpace(float3(ScreenCoordUV, LoadDepth(PixelCoord)));
-    float3 NormalWS = LoadNormalWS(PixelCoord);
-    float3 ViewWS = normalize(g_Camera.f4Position.xyz - PositionWS);
+    float SurfaceDepth = LoadDepth(PixelCoord);
+    float3 PositionWS = ScreenSpaceToWorldSpace(float3(ScreenCoordUV, SurfaceDepth));
+    // Small length errors in FP16 normals can suppress the GGX peak on smooth surfaces.
+    float3 NormalWS = normalize(LoadNormalWS(PixelCoord));
+    float3 ViewWS = GetViewDirectionWS(PositionWS, g_Camera.f4Position.xyz, g_Camera.mViewInv, g_Camera.mProj);
     float NdotV = saturate(dot(NormalWS, ViewWS));
 
     float Roughness = LoadRoughness(PixelCoord);
@@ -167,6 +183,6 @@ PSOutput ComputeSpatialReconstructionPS(in FullScreenTriangleVSOutput VSOut)
     PSOutput Output;
     Output.ResolvedRadiance = PixelAreaStat.ColorSum / max(PixelAreaStat.WeightSum, 1e-6f);
     Output.ResolvedVariance = PixelAreaStat.Variance / max(PixelAreaStat.WeightSum, 1e-6f);
-    Output.ResolvedDepth = ComputeResolvedDepth(PositionWS, NearestSurfaceHitDistance);
+    Output.ResolvedDepth = ComputeResolvedDepth(PositionWS, SurfaceDepth, NearestSurfaceHitDistance);
     return Output;
 }

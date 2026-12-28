@@ -26,6 +26,7 @@
 
 #include "Assets/RadientMaterialAssetManager.hpp"
 
+#include "Assets/RadientMaterialAssetFactory.hpp"
 #include "Assets/RadientMaterialDefinitionImpl.hpp"
 #include "Assets/RadientMaterialStorage.hpp"
 #include "DebugUtilities.hpp"
@@ -93,16 +94,18 @@ RADIENT_STATUS RadientMaterialAssetManager::CreateDefinition(
 }
 
 RADIENT_STATUS RadientMaterialAssetManager::CreateMaterial(
-    IRadientMaterialDefinitionAsset* pDefinition,
-    IRadientMaterialAsset**          ppMaterial)
+    const RadientMaterialCreateInfo& MaterialCI,
+    IRadientMaterialAsset**          ppMaterial,
+    IRadientAssetDependency*         pDependency,
+    IRadientMaterialWriter**         ppInitialWriter,
+    bool                             ReadOnly)
 {
-    if (pDefinition == nullptr || ppMaterial == nullptr)
+    RadientMaterialDetail::ResetMaterialOutputs(ppMaterial, ppInitialWriter);
+    if (MaterialCI.pDefinition == nullptr || ppMaterial == nullptr)
         return RADIENT_STATUS_INVALID_ARGUMENT;
-    DEV_CHECK_ERR(*ppMaterial == nullptr, "Output material pointer must be null. Overwriting a non-null output pointer may result in memory leaks.");
-    *ppMaterial = nullptr;
 
     RefCntAutoPtr<RadientMaterialDefinitionImpl> pDefinitionImpl{
-        pDefinition, IID_MaterialDefinitionImpl};
+        MaterialCI.pDefinition, IID_MaterialDefinitionImpl};
     if (pDefinitionImpl == nullptr)
         return RADIENT_STATUS_INVALID_ARGUMENT;
 
@@ -112,10 +115,12 @@ RADIENT_STATUS RadientMaterialAssetManager::CreateMaterial(
 
     try
     {
-        const RadientMaterialDetail::MaterialAssetIdentity Identity{
-            m_pChangeTracker,
-            m_pChangeTracker->AllocateMaterialID()};
-        RefCntAutoPtr<IRadientMaterialAsset> pMaterial = pDefinitionImpl->CreateAsset(Identity);
+        const RadientMaterialDetail::MaterialAssetCreateInfo CI{
+            {m_pChangeTracker, m_pChangeTracker->AllocateMaterialID()},
+            MaterialCI.Name,
+            ReadOnly,
+            pDependency};
+        RefCntAutoPtr<IRadientMaterialAsset> pMaterial = pDefinitionImpl->CreateAsset(CI, ppInitialWriter);
         if (pMaterial == nullptr)
             return RADIENT_STATUS_INVALID_OPERATION;
 

@@ -81,7 +81,7 @@ bool WaitForMeshDrawableStatus(IRadientMeshAsset* pMesh,
         if (pUploadManager != nullptr && pContext != nullptr)
             PumpUploadManager(*pUploadManager, *pContext);
 
-        std::this_thread::sleep_for(1ms);
+        TestingEnvironment::YieldExecution(1);
     }
 
     return RadientMeshAssetManager::GetDrawableMesh(pMesh, true).Status == ExpectedStatus;
@@ -95,7 +95,7 @@ bool WaitForMeshLoadStatus(IRadientMeshAsset* pMesh,
         if (RadientMeshAssetManager::GetLoadStatus(pMesh) == ExpectedStatus)
             return true;
 
-        std::this_thread::sleep_for(1ms);
+        TestingEnvironment::YieldExecution(1);
     }
 
     return RadientMeshAssetManager::GetLoadStatus(pMesh) == ExpectedStatus;
@@ -323,7 +323,7 @@ TEST(RadientMeshAssetManagerGPUTest, RejectsOversizedVertexStreamsBeforeAllocati
         if (OversizedBuffer < Attributes.size())
             Attributes[OversizedBuffer].RelativeOffset = GPU_UPLOAD_MAX_BUFFER_SIZE;
         std::unique_ptr<RadientMeshVertexSource> pSource{new RadientMeshVertexSource{VertexData}};
-        EXPECT_EQ(pSource->SetVertexAttributes(Attributes.data(), static_cast<Uint32>(Attributes.size())), RADIENT_STATUS_OK);
+        EXPECT_EQ(pSource->SetVertexAttributes(Attributes), RADIENT_STATUS_OK);
         return pSource;
     };
 
@@ -350,7 +350,7 @@ TEST(RadientMeshAssetManagerGPUTest, RejectsOversizedVertexStreamsBeforeAllocati
             while (RadientMeshAssetManager::GetLoadStatus(pVertices) == RADIENT_STATUS_PENDING &&
                    std::chrono::steady_clock::now() < Deadline)
             {
-                std::this_thread::sleep_for(1ms);
+                TestingEnvironment::YieldExecution(1);
             }
             ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(pVertices), RADIENT_STATUS_INVALID_ARGUMENT);
             pThreadPool->WaitForAllTasks();
@@ -381,7 +381,10 @@ TEST(RadientMeshAssetManagerGPUTest, RejectsOversizedVertexStreamsBeforeAllocati
         ASSERT_EQ(RadientMeshAssetManager::GetLoadStatus(pCPUVertices), RADIENT_STATUS_OK);
         const RadientMeshGeometryData    Geometry{pCPUVertices};
         RefCntAutoPtr<IRadientMeshAsset> pCPUMesh;
-        ASSERT_EQ(pCPUOnlyManager->CreateMeshView(*pThreadPool, &Geometry, 1, ViewCI, &pCPUMesh), RADIENT_STATUS_PENDING);
+        // The worker may publish the mesh before CreateMeshView returns.
+        const RADIENT_STATUS CPUCreateStatus = pCPUOnlyManager->CreateMeshView(*pThreadPool, &Geometry, 1, ViewCI, &pCPUMesh);
+        ASSERT_TRUE(CPUCreateStatus == RADIENT_STATUS_OK || CPUCreateStatus == RADIENT_STATUS_PENDING) << CPUCreateStatus;
+        ASSERT_NE(pCPUMesh, nullptr);
         pThreadPool->WaitForAllTasks();
         EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(pCPUMesh), RADIENT_STATUS_OK);
         EXPECT_EQ(RadientMeshAssetManager::GetGPUResourceStatus(pCPUMesh), RADIENT_STATUS_NO_GPU_DATA);
@@ -393,7 +396,9 @@ TEST(RadientMeshAssetManagerGPUTest, RejectsOversizedVertexStreamsBeforeAllocati
     ASSERT_EQ(pMeshManager->CreateMeshVertexData(*pThreadPool, MakeSource(2), &pVertices), RADIENT_STATUS_PENDING);
     const RadientMeshGeometryData    Geometry{pVertices};
     RefCntAutoPtr<IRadientMeshAsset> pMesh;
-    ASSERT_EQ(pMeshManager->CreateMeshView(*pThreadPool, &Geometry, 1, ViewCI, &pMesh), RADIENT_STATUS_PENDING);
+    const RADIENT_STATUS             CreateStatus = pMeshManager->CreateMeshView(*pThreadPool, &Geometry, 1, ViewCI, &pMesh);
+    ASSERT_TRUE(CreateStatus == RADIENT_STATUS_OK || CreateStatus == RADIENT_STATUS_PENDING) << CreateStatus;
+    ASSERT_NE(pMesh, nullptr);
     ASSERT_TRUE(WaitForMeshDrawableStatus(pMesh, RADIENT_STATUS_OK, pUploadManager, pContext));
     EXPECT_EQ(RadientMeshAssetManager::GetLoadStatus(pMesh), RADIENT_STATUS_OK);
     EXPECT_EQ(pResourceManager->GetVertexPoolUsageStats().AllocationCount, InitialStats.AllocationCount + 1);
@@ -499,19 +504,19 @@ TEST(RadientMeshAssetManagerGPUTest, AllocatesOnlyActiveVertexBuffersAndPreserve
         }
     }
 
-    // POSITION and COLOR_0 occupy separate 12-byte and 16-byte streams.
+    // POSITION and COLOR_0 occupy separate 12-byte and 4-byte streams.
     // Absent attributes must not occupy storage in either the pool or reflection.
     const VertexPoolDesc& PoolDesc = pPool->GetDesc();
     ASSERT_EQ(PoolDesc.NumElements, 2u);
     EXPECT_EQ(PoolDesc.pElements[0].Size, 12u);
-    EXPECT_EQ(PoolDesc.pElements[1].Size, 16u);
+    EXPECT_EQ(PoolDesc.pElements[1].Size, 4u);
     EXPECT_GE(PoolDesc.VertexCount, 6u);
     ASSERT_NE(pPool->GetBuffer(0), nullptr);
     ASSERT_NE(pPool->GetBuffer(1), nullptr);
 
     BufferDesc ReadbackDesc;
     ReadbackDesc.Name           = "Compact vertex pool readback";
-    ReadbackDesc.Size           = 3u * (12u + 16u);
+    ReadbackDesc.Size           = 3u * (12u + 4u);
     ReadbackDesc.Usage          = USAGE_STAGING;
     ReadbackDesc.CPUAccessFlags = CPU_ACCESS_READ;
     RefCntAutoPtr<IBuffer> pReadbackBuffer;
@@ -526,32 +531,36 @@ TEST(RadientMeshAssetManagerGPUTest, AllocatesOnlyActiveVertexBuffersAndPreserve
         const RadientVertexLayoutDesc& Layout = Desc.pGeometries[0].VertexLayout;
         ASSERT_EQ(Layout.BufferCount, 2u);
         EXPECT_EQ(Layout.pBuffers[0].ByteStride, 12u);
-        EXPECT_EQ(Layout.pBuffers[1].ByteStride, 16u);
+        EXPECT_EQ(Layout.pBuffers[1].ByteStride, 4u);
         ASSERT_EQ(Layout.AttributeCount, 2u);
         EXPECT_STREQ(Layout.pAttributes[0].Semantic, "POSITION");
         EXPECT_EQ(Layout.pAttributes[0].BufferIndex, 0u);
         EXPECT_STREQ(Layout.pAttributes[1].Semantic, "COLOR_0");
         EXPECT_EQ(Layout.pAttributes[1].BufferIndex, 1u);
+        EXPECT_EQ(Layout.pAttributes[1].ComponentType, RADIENT_VERTEX_COMPONENT_TYPE_UINT8);
+        EXPECT_EQ(Layout.pAttributes[1].ComponentCount, 4u);
+        EXPECT_TRUE(Layout.pAttributes[1].Normalized);
 
         const RadientDrawableMeshResolveResult Result     = RadientMeshAssetManager::GetDrawableMesh(Meshes[MeshIndex], true);
         const Uint64                           BaseVertex = Result.pMesh->Geometries[0].BaseVertex;
         pContext->CopyBuffer(pPool->GetBuffer(0), BaseVertex * 12u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
                              pReadbackBuffer, 0, 3u * 12u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-        pContext->CopyBuffer(pPool->GetBuffer(1), BaseVertex * 16u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
-                             pReadbackBuffer, 3u * 12u, 3u * 16u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+        pContext->CopyBuffer(pPool->GetBuffer(1), BaseVertex * 4u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION,
+                             pReadbackBuffer, 3u * 12u, 3u * 4u, RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
         pContext->WaitForIdle();
         MapHelper<Float32>   MappedData{pContext, pReadbackBuffer, MAP_READ, MAP_FLAG_DO_NOT_WAIT};
         const Float32* const pData = MappedData;
         ASSERT_NE(pData, nullptr);
+        const Uint8* const pColors = reinterpret_cast<const Uint8*>(pData + 9);
         for (Uint32 Vertex = 0; Vertex < Positions[MeshIndex].size(); ++Vertex)
         {
             EXPECT_FLOAT_EQ(pData[Vertex * 3 + 0], Positions[MeshIndex][Vertex].x);
             EXPECT_FLOAT_EQ(pData[Vertex * 3 + 1], Positions[MeshIndex][Vertex].y);
             EXPECT_FLOAT_EQ(pData[Vertex * 3 + 2], Positions[MeshIndex][Vertex].z);
-            EXPECT_FLOAT_EQ(pData[9 + Vertex * 4 + 0], Colors[Vertex].x);
-            EXPECT_FLOAT_EQ(pData[9 + Vertex * 4 + 1], Colors[Vertex].y);
-            EXPECT_FLOAT_EQ(pData[9 + Vertex * 4 + 2], Colors[Vertex].z);
-            EXPECT_FLOAT_EQ(pData[9 + Vertex * 4 + 3], Colors[Vertex].w);
+            EXPECT_FLOAT_EQ(pColors[Vertex * 4 + 0] / 255.f, Colors[Vertex].x);
+            EXPECT_FLOAT_EQ(pColors[Vertex * 4 + 1] / 255.f, Colors[Vertex].y);
+            EXPECT_FLOAT_EQ(pColors[Vertex * 4 + 2] / 255.f, Colors[Vertex].z);
+            EXPECT_FLOAT_EQ(pColors[Vertex * 4 + 3] / 255.f, Colors[Vertex].w);
         }
     }
 }
@@ -868,7 +877,7 @@ TEST(RadientMeshAssetManagerGPUTest, MeshViewAcceptsPendingMorphTargetCacheHit)
             pResourceManager->GetMorphTargetBufferUsageStats().AllocationCount != 1) &&
            std::chrono::steady_clock::now() < AllocationDeadline)
     {
-        std::this_thread::sleep_for(1ms);
+        TestingEnvironment::YieldExecution(1);
     }
     ASSERT_EQ(pResourceManager->GetVertexPoolUsageStats().AllocationCount, 1u);
     ASSERT_EQ(pResourceManager->GetMorphTargetBufferUsageStats().AllocationCount, 1u);
